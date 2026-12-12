@@ -1,0 +1,562 @@
+//! Настоящие узлы на loopback: настоящий QUIC, настоящие файлы.
+
+use kopir_core::proto::OfferItem;
+use kopir_core::transfer::{self, LocalItem};
+use kopir_core::*;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct T {
+    node: Node,
+    rx: UnboundedReceiver<Event>,
+    dir: TempDir,
+    addr: String,
+}
+
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn cfg(dir: &Path, port: u16) -> NodeConfig {
+    let mut c = NodeConfig::new(dir.join("data"), dir.join("in"));
+    c.quic_port = port;
+    c.guest_port = 0;
+    c.discovery = false;
+    c
+}
+
+async fn node(name: &str) -> T {
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let (node, rx) = Node::start(cfg(dir.path(), port)).await.unwrap();
+    let mut s = node.snapshot().settings;
+    s.name = name.into();
+    node.update_settings(s).unwrap();
+    T { node, rx, dir, addr: format!("127.0.0.1:{port}") }
+}
+
+impl T {
+    async fn wait<R>(&mut self, mut f: impl FnMut(&Event) -> Option<R>) -> R {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let e = self.rx.recv().await.expect("узел остановился");
+                if let Some(r) = f(&e) {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("событие не пришло")
+    }
+
+    async fn done(&mut self, id: Option<&str>) -> TransferInfo {
+        self.wait(|e| match e {
+            Event::Transfer { transfer } if transfer.state.finished() && id.is_none_or(|i| i == transfer.id) => Some(transfer.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn peer(&self, id: &str) -> Option<PeerView> {
+        self.node.snapshot().peers.into_iter().find(|p| p.id == id)
+    }
+
+    fn inbox(&self) -> PathBuf {
+        self.dir.path().join("in")
+    }
+
+    fn src(&self) -> PathBuf {
+        let p = self.dir.path().join("src");
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+/// `a` просит сопряжения у `b`, код берётся с экрана `b`.
+async fn pair(a: &mut T, b: &mut T) {
+    let req = a.node.pair(&b.addr).unwrap();
+    let code = b.wait(|e| if let Event::PairShowCode { code, .. } = e { Some(code.clone()) } else { None }).await;
+    a.wait(|e| matches!(e, Event::PairEnterCode { .. }).then_some(())).await;
+    a.node.submit_code(&req, Some(code));
+    let ok = a.wait(|e| if let Event::PairDone { ok, .. } = e { Some(*ok) } else { None }).await;
+    assert!(ok);
+    b.wait(|e| matches!(e, Event::PairDone { ok: true, .. }).then_some(())).await;
+    for _ in 0..50 {
+        if a.peer(&b.node.id()).is_some_and(|p| p.connected) && b.peer(&a.node.id()).is_some_and(|p| p.connected) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("сессия не поднялась");
+}
+
+async fn guest(a: &mut T, b: &mut T) {
+    a.node.guest_connect(&b.addr).unwrap();
+    let (req, sas_b) = b.wait(|e| if let Event::GuestRequest { req, sas, .. } = e { Some((req.clone(), sas.clone())) } else { None }).await;
+    let sas_a = a.wait(|e| if let Event::GuestWaiting { sas, .. } = e { Some(sas.clone()) } else { None }).await;
+    assert_eq!(sas_a, sas_b, "код сверки совпадает на обеих сторонах");
+    b.node.resolve_guest(&req, true);
+    a.wait(|e| matches!(e, Event::GuestDone { ok: true, .. }).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+fn write_tree(root: &Path) -> HashMap<String, Vec<u8>> {
+    let mut m = HashMap::new();
+    let mut put = |rel: &str, data: Vec<u8>| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, &data).unwrap();
+        m.insert(rel.to_string(), data);
+    };
+    put("папка/большой.bin", (0..30_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect());
+    put("папка/пустой.txt", vec![]);
+    for i in 0..300 {
+        put(&format!("папка/мелочь/{i}.txt"), format!("файл {i}").into_bytes());
+    }
+    std::fs::create_dir_all(root.join("папка/пустая папка")).unwrap();
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_with_code_persists_and_reconnects() {
+    let mut a = node("Ноутбук").await;
+    let mut b = node("Игровой").await;
+    pair(&mut a, &mut b).await;
+    let bid = b.node.id();
+    let aid = a.node.id();
+    assert_eq!(a.peer(&bid).unwrap().kind, PeerKind::Trusted);
+    assert_eq!(a.peer(&bid).unwrap().name, "Игровой");
+    assert_eq!(b.peer(&aid).unwrap().name, "Ноутбук");
+
+    // Перезапуск: то же хранилище, тот же порт. Код больше не спрашивается.
+    let port: u16 = b.addr.rsplit(':').next().unwrap().parse().unwrap();
+    b.node.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (node2, rx2) = Node::start(cfg(b.dir.path(), port)).await.unwrap();
+    assert_eq!(node2.id(), bid, "личность устройства сохранилась");
+    b.node = node2;
+    b.rx = rx2;
+    let mut up = false;
+    for _ in 0..200 {
+        if b.peer(&aid).is_some_and(|p| p.connected) && a.peer(&bid).is_some_and(|p| p.connected) {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "доверенные устройства сами соединились после перезапуска");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_code_then_right_code() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let req = a.node.pair(&b.addr).unwrap();
+    let code = b.wait(|e| if let Event::PairShowCode { code, .. } = e { Some(code.clone()) } else { None }).await;
+    a.wait(|e| matches!(e, Event::PairEnterCode { wrong: false, .. }).then_some(())).await;
+    let bad = if code == "000000" { "000001" } else { "000000" };
+    a.node.submit_code(&req, Some(bad.into()));
+    let left = a.wait(|e| if let Event::PairEnterCode { wrong: true, attempts_left, .. } = e { Some(*attempts_left) } else { None }).await;
+    assert_eq!(left, 2);
+    a.node.submit_code(&req, Some(code));
+    assert!(a.wait(|e| if let Event::PairDone { ok, .. } = e { Some(*ok) } else { None }).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_wrong_codes_burn_the_attempt() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let req = a.node.pair(&b.addr).unwrap();
+    let code = b.wait(|e| if let Event::PairShowCode { code, .. } = e { Some(code.clone()) } else { None }).await;
+    let bad = if code == "111111" { "222222" } else { "111111" };
+    for _ in 0..3 {
+        a.wait(|e| matches!(e, Event::PairEnterCode { .. }).then_some(())).await;
+        a.node.submit_code(&req, Some(bad.into()));
+    }
+    assert!(!a.wait(|e| if let Event::PairDone { ok, .. } = e { Some(*ok) } else { None }).await);
+    assert!(!b.wait(|e| if let Event::PairDone { ok, .. } = e { Some(*ok) } else { None }).await);
+    assert!(a.peer(&b.node.id()).is_none());
+    assert!(b.peer(&a.node.id()).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stranger_cannot_claim_to_be_trusted() {
+    let a = node("A").await;
+    let b = node("B").await;
+    let e = b.node.raw_dial_trusted(a.addr.parse().unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("не сопряжено"), "{e}");
+    assert!(a.peer(&b.node.id()).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_transfer_is_exact_and_names_do_not_collide() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let want = write_tree(&a.src());
+    let peer = b.node.id();
+
+    let id = a.node.send_files(&peer, vec![a.src().join("папка")]).await.unwrap();
+    let t = a.done(Some(&id)).await;
+    assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
+    let r = b.done(None).await;
+    assert_eq!(r.state, TransferState::Done);
+    assert_eq!(r.saved_to.as_deref(), Some(b.inbox().join("папка").as_path()));
+    for (rel, data) in &want {
+        assert_eq!(&std::fs::read(b.inbox().join(rel)).unwrap(), data, "{rel}");
+    }
+    assert!(b.inbox().join("папка/пустая папка").is_dir());
+
+    // Вторая отправка той же папки ничего не перезаписывает.
+    let id2 = a.node.send_files(&peer, vec![a.src().join("папка/пустой.txt")]).await.unwrap();
+    a.done(Some(&id2)).await;
+    let id3 = a.node.send_files(&peer, vec![a.src().join("папка/пустой.txt")]).await.unwrap();
+    a.done(Some(&id3)).await;
+    assert!(b.inbox().join("пустой.txt").is_file());
+    assert!(b.inbox().join("пустой (1).txt").is_file());
+    assert!(!walk(&b.inbox()).iter().any(|p| p.to_string_lossy().ends_with(".kopirpart")));
+}
+
+fn walk(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Ok(d) = std::fs::read_dir(p) {
+        for e in d.flatten() {
+            out.push(e.path());
+            out.extend(walk(&e.path()));
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_from_either_side_leaves_no_debris() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let src = a.src().join("огромный.bin");
+    let f = std::fs::File::create(&src).unwrap();
+    f.set_len(3_000_000_000).unwrap();
+    let peer = b.node.id();
+
+    let mut last: Option<String> = None;
+    for side in [0, 1] {
+        let id = a.node.send_files(&peer, vec![src.clone()]).await.unwrap();
+        a.wait(|e| matches!(e, Event::Transfer { transfer } if transfer.state == TransferState::Active && transfer.done > 0).then_some(())).await;
+        let prev = last.clone();
+        let rid = b.wait(|e| match e {
+            Event::Transfer { transfer } if Some(&transfer.id) != prev.as_ref() && transfer.dir == Direction::In => Some(transfer.id.clone()),
+            _ => None,
+        }).await;
+        last = Some(rid.clone());
+        if side == 0 {
+            a.node.cancel_transfer(&id);
+        } else {
+            b.node.cancel_transfer(&rid);
+        }
+        assert_eq!(a.done(Some(&id)).await.state, TransferState::Canceled);
+        assert_eq!(b.done(Some(&rid)).await.state, TransferState::Canceled);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(walk(&b.inbox()).is_empty(), "после отмены {side}: {:?}", walk(&b.inbox()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_path_is_refused_before_anything_is_written() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let peer = b.node.id();
+    let src = a.src().join("x");
+    std::fs::write(&src, b"owned").unwrap();
+    let conn = a.node.raw_conn(&peer).unwrap();
+    let info = transfer::new_out_info(&peer, "x".into(), 1, 5);
+    let items = vec![LocalItem { src: Some(src), offer: OfferItem { path: "../../evil.txt".into(), size: 5, dir: false, mtime: None } }];
+    transfer::send(a.node.inner.clone(), conn, info, items, Default::default()).await;
+    let t = a.done(None).await;
+    assert_eq!(t.state, TransferState::Failed);
+    assert!(t.error.unwrap().contains("недопустимые пути"));
+    assert!(!b.dir.path().join("evil.txt").exists());
+    assert!(walk(&b.inbox()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hash_mismatch_drops_only_the_broken_file() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let peer = b.node.id();
+    let bad = a.src().join("битый.bin");
+    let good = a.src().join("целый.bin");
+    std::fs::write(&bad, vec![7u8; 100]).unwrap();
+    std::fs::write(&good, vec![9u8; 100]).unwrap();
+    let conn = a.node.raw_conn(&peer).unwrap();
+    let info = transfer::new_out_info(&peer, "2".into(), 2, 1200);
+    let items = vec![
+        // Объявлено больше, чем есть: файл «укоротился» во время передачи.
+        LocalItem { src: Some(bad), offer: OfferItem { path: "битый.bin".into(), size: 1100, dir: false, mtime: None } },
+        LocalItem { src: Some(good), offer: OfferItem { path: "целый.bin".into(), size: 100, dir: false, mtime: None } },
+    ];
+    transfer::send(a.node.inner.clone(), conn, info, items, Default::default()).await;
+    assert_eq!(a.done(None).await.state, TransferState::Partial);
+    assert_eq!(b.done(None).await.state, TransferState::Partial);
+    assert!(!b.inbox().join("битый.bin").exists());
+    assert_eq!(std::fs::read(b.inbox().join("целый.bin")).unwrap(), vec![9u8; 100]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_session_asks_for_files_and_leaves_no_trace() {
+    let mut a = node("Гость").await;
+    let mut b = node("Хозяин").await;
+    guest(&mut a, &mut b).await;
+    let (aid, bid) = (a.node.id(), b.node.id());
+    assert_eq!(b.peer(&aid).unwrap().kind, PeerKind::Guest);
+
+    let src = a.src().join("фото.jpg");
+    std::fs::write(&src, b"jpeg").unwrap();
+    let id = a.node.send_files(&bid, vec![src.clone()]).await.unwrap();
+    let offer = b.wait(|e| if let Event::Offer { transfer, .. } = e { Some(transfer.id.clone()) } else { None }).await;
+    assert!(walk(&b.inbox()).is_empty(), "до согласия ничего не пишем");
+    b.node.resolve_offer(&offer, false);
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Rejected);
+
+    let id = a.node.send_files(&bid, vec![src]).await.unwrap();
+    let offer = b.wait(|e| if let Event::Offer { transfer, .. } = e { Some(transfer.id.clone()) } else { None }).await;
+    b.node.resolve_offer(&offer, true);
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Done);
+
+    // Гость не может открыть ссылку у хозяина, лезть в буфер и заметки.
+    let conn = a.node.raw_conn(&bid).unwrap();
+    a.node.send_text(&bid, "https://example.com".into(), true).await.unwrap();
+    let mut s = conn.open_uni().await.unwrap();
+    proto::write_frame(&mut s, &proto::Msg::Clipboard { text: "вирус".into() }).await.unwrap();
+    s.finish().unwrap();
+    let got = b.wait(|e| match e {
+        Event::OpenUrl { .. } => Some(false),
+        Event::ClipboardIn { .. } => Some(false),
+        Event::TextIn { .. } => Some(true),
+        _ => None,
+    }).await;
+    assert!(got, "ссылка от гостя остаётся просто текстом");
+
+    b.node.disconnect(&aid);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(b.peer(&aid).is_none());
+    assert!(a.peer(&bid).is_none());
+    assert!(b.node.timeline(&aid).is_empty(), "лента гостя стёрта");
+    let saved = std::fs::read_to_string(b.dir.path().join("data/trusted.json")).unwrap_or_default();
+    assert!(!saved.contains(&aid));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_can_be_declined() {
+    let mut a = node("Гость").await;
+    let mut b = node("Хозяин").await;
+    a.node.guest_connect(&b.addr).unwrap();
+    let req = b.wait(|e| if let Event::GuestRequest { req, .. } = e { Some(req.clone()) } else { None }).await;
+    b.node.resolve_guest(&req, false);
+    let ok = a.wait(|e| if let Event::GuestDone { ok, .. } = e { Some(*ok) } else { None }).await;
+    assert!(!ok);
+    assert!(b.peer(&a.node.id()).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_link_clipboard() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (aid, bid) = (a.node.id(), b.node.id());
+
+    a.node.send_text(&bid, "привет".into(), false).await.unwrap();
+    let t = b.wait(|e| if let Event::TextIn { text, .. } = e { Some(text.clone()) } else { None }).await;
+    assert_eq!(t, "привет");
+    assert_eq!(b.node.timeline(&aid).len(), 1);
+    assert_eq!(a.node.timeline(&bid).len(), 1);
+
+    a.node.send_text(&bid, "https://bralin.kz/".into(), true).await.unwrap();
+    let u = b.wait(|e| if let Event::OpenUrl { url, .. } = e { Some(url.clone()) } else { None }).await;
+    assert_eq!(u, "https://bralin.kz/");
+    a.node.send_text(&bid, "file:///etc/passwd".into(), true).await.unwrap();
+    let txt = b.wait(|e| match e {
+        Event::OpenUrl { .. } => Some(None),
+        Event::TextIn { text, .. } => Some(Some(text.clone())),
+        _ => None,
+    }).await;
+    assert_eq!(txt.as_deref(), Some("file:///etc/passwd"), "не-http никогда не открывается");
+
+    // Буфер работает, только если включён на обеих сторонах.
+    a.node.set_clipboard_sync(&bid, true);
+    a.node.broadcast_clipboard("без согласия".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.node.set_clipboard_sync(&aid, true);
+    a.node.broadcast_clipboard("с согласием".into());
+    let c = b.wait(|e| if let Event::ClipboardIn { text, .. } = e { Some(text.clone()) } else { None }).await;
+    assert_eq!(c, "с согласием");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_sync_live_and_after_reconnect() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let before = a.node.note_save(None, "Список", "хлеб").unwrap();
+    pair(&mut a, &mut b).await;
+    b.wait(|e| matches!(e, Event::NotesChanged).then_some(())).await;
+    assert_eq!(b.node.notes()[0].body, "хлеб");
+
+    b.node.note_save(Some(before.id.clone()), "Список", "хлеб, молоко").unwrap();
+    a.wait(|e| matches!(e, Event::NotesChanged).then_some(())).await;
+    assert_eq!(a.node.notes()[0].body, "хлеб, молоко");
+
+    b.node.note_delete(&before.id).unwrap();
+    a.wait(|e| matches!(e, Event::NotesChanged).then_some(())).await;
+    assert!(a.node.notes().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_conflict_keeps_both_versions() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let n = a.node.note_save(None, "План", "исходный").unwrap();
+    b.wait(|e| matches!(e, Event::NotesChanged).then_some(())).await;
+
+    let port: u16 = b.addr.rsplit(':').next().unwrap().parse().unwrap();
+    b.node.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.node.note_save(Some(n.id.clone()), "План", "правка на A").unwrap();
+    let (node2, rx2) = Node::start(cfg(b.dir.path(), port)).await.unwrap();
+    b.node = node2;
+    b.rx = rx2;
+    b.node.note_save(Some(n.id.clone()), "План", "правка на B").unwrap();
+    for _ in 0..200 {
+        if a.node.notes().len() == 2 && b.node.notes().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let bodies = |t: &T| {
+        let mut v: Vec<_> = t.node.notes().into_iter().map(|n| n.body).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(bodies(&a), vec!["правка на A", "правка на B"]);
+    assert_eq!(bodies(&a), bodies(&b));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_unpairs_both_sides() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (aid, bid) = (a.node.id(), b.node.id());
+    a.node.forget(&bid).await;
+    b.wait(|e| matches!(e, Event::Unpaired { .. }).then_some(())).await;
+    assert!(b.peer(&aid).is_none());
+    assert!(a.peer(&bid).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speedtest_reports_both_directions() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let r = a.node.speedtest(&b.node.id(), 1).await.unwrap();
+    assert!(r.up_mbps > 1.0 && r.down_mbps > 1.0, "{r:?}");
+    println!("loopback: {r:?}");
+}
+
+async fn http(from: Ipv4Addr, port: u16, head: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::new(IpAddr::V4(from), 0)).unwrap();
+    let mut s = sock.connect(SocketAddr::from(([127, 0, 0, 1], port))).await.unwrap();
+    s.write_all(format!("{head}\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut out = vec![];
+    s.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out);
+    let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    (status, out[at..].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_web_page_token_claim_upload_download() {
+    let host = node("Хозяин").await;
+    let shared = host.src().join("для гостя.txt");
+    std::fs::write(&shared, "держи").unwrap();
+    let info = host.node.guest_web_start(vec![shared], Some("127.0.0.1".into())).await.unwrap();
+    assert!(info.qr_svg.contains("<svg"));
+    let url = info.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, rest) = url.split_once('/').unwrap();
+    let port: u16 = port.parse().unwrap();
+    let token = rest.trim_end_matches('/');
+    let me = Ipv4Addr::new(127, 0, 0, 1);
+
+    assert_eq!(http(me, port, "GET / HTTP/1.1", b"").await.0, 404);
+    assert_eq!(http(me, port, "GET /deadbeef/ HTTP/1.1", b"").await.0, 404);
+    let (st, page) = http(me, port, &format!("GET /{token}/ HTTP/1.1"), b"").await;
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&page).contains("Көпір"));
+    assert_eq!(host.node.snapshot().guest.unwrap().claimed_by.as_deref(), Some("127.0.0.1"));
+
+    // Ссылка, подсмотренная другим адресом, не работает.
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    assert_eq!(http(other, port, &format!("GET /{token}/state HTTP/1.1"), b"").await.0, 403);
+
+    let (_, st_body) = http(me, port, &format!("GET /{token}/state HTTP/1.1"), b"").await;
+    let v: serde_json::Value = serde_json::from_slice(&st_body).unwrap();
+    assert_eq!(v["files"][0]["name"], "для гостя.txt");
+    let fid = v["files"][0]["id"].as_str().unwrap();
+    let (st, data) = http(me, port, &format!("GET /{token}/file/{fid} HTTP/1.1"), b"").await;
+    assert_eq!((st, data.as_slice()), (200, "держи".as_bytes()));
+
+    let (st, _) = http(me, port, &format!("POST /{token}/upload?name=..%2F..%2Fevil.txt&size=3 HTTP/1.1"), b"abc").await;
+    assert_eq!(st, 204);
+    assert_eq!(std::fs::read(host.inbox().join("evil.txt")).unwrap(), b"abc", "путь срезан до имени");
+    assert!(!host.dir.path().join("evil.txt").exists());
+
+    let (st, _) = http(me, port, &format!("POST /{token}/text HTTP/1.1"), "ссылка".as_bytes()).await;
+    assert_eq!(st, 204);
+    assert_eq!(host.node.snapshot().guest.unwrap().texts[0].text, "ссылка");
+
+    host.node.guest_web_stop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "сервер закрыт");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sender_changes_mind_while_the_offer_is_open() {
+    let mut a = node("Гость").await;
+    let mut b = node("Хозяин").await;
+    guest(&mut a, &mut b).await;
+    let src = a.src().join("x.bin");
+    std::fs::write(&src, b"123").unwrap();
+    let id = a.node.send_files(&b.node.id(), vec![src]).await.unwrap();
+    let rid = b.wait(|e| if let Event::Offer { transfer, .. } = e { Some(transfer.id.clone()) } else { None }).await;
+    a.node.cancel_transfer(&id);
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Canceled);
+    assert_eq!(b.done(Some(&rid)).await.state, TransferState::Canceled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_stranger_does_not_hold_the_pairing_slot() {
+    // Второй запрос отказывает, пока первый ждёт; после отмены слот свободен.
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    let mut c = node("C").await;
+    let r1 = a.node.pair(&b.addr).unwrap();
+    let srv = b.wait(|e| if let Event::PairShowCode { req, .. } = e { Some(req.clone()) } else { None }).await;
+    c.node.pair(&b.addr).unwrap();
+    let reason = c.wait(|e| if let Event::PairDone { reason, .. } = e { Some(reason.clone()) } else { None }).await;
+    assert!(reason.unwrap().contains("не принимает"));
+    b.node.cancel_pair(&srv);
+    a.node.submit_code(&r1, Some("123456".into()));
+    assert!(!a.wait(|e| if let Event::PairDone { ok, .. } = e { Some(*ok) } else { None }).await);
+    tokio::time::sleep(Duration::from_millis(5200)).await; // пауза на один IP
+    c.node.pair(&b.addr).unwrap();
+    b.wait(|e| matches!(e, Event::PairShowCode { .. }).then_some(())).await;
+}
