@@ -3,7 +3,7 @@ members = ["crates/kopir-core", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
@@ -16,3 +16,7 @@ panic = "abort"
 
 [profile.dev]
 debug = 1
+
+# Хеш начала файла при докачке: без оптимизаций гигабайты считались бы минутами.
+[profile.dev.package.blake3]
+opt-level = 3

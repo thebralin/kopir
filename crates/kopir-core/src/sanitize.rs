@@ -85,6 +85,12 @@ pub fn unique_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Свободное имя для папки пачки: `2026-12-13 14-05-32`, при совпадении `… (1)`.
+/// Двоеточий нет: Windows их в именах не допускает.
+pub fn batch_dir(base: &Path) -> PathBuf {
+    unique_path(&base.join(chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string()))
+}
+
 pub fn part_of(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
     s.push(".kopirpart");

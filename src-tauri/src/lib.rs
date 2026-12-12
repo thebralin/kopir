@@ -68,8 +68,9 @@ async fn cancel_transfer(n: State<'_, Node>, id: String) -> R<()> {
     Ok(())
 }
 #[tauri::command]
-async fn send_files(n: State<'_, Node>, peer: String, paths: Vec<PathBuf>) -> R<String> {
-    e(n.send_files(&peer, paths).await)
+async fn send_files(n: State<'_, Node>, peer: String, paths: Vec<PathBuf>, batch: Option<bool>) -> R<String> {
+    let batch = batch.unwrap_or_else(|| n.snapshot().settings.batch_folders);
+    e(n.send_files_with(&peer, paths, batch).await)
 }
 #[tauri::command]
 async fn send_text(n: State<'_, Node>, peer: String, text: String, open: bool) -> R<()> {
@@ -141,6 +142,12 @@ async fn guest_web_stop(n: State<'_, Node>) -> R<()> {
 #[tauri::command]
 async fn reveal(app: AppHandle, path: PathBuf) -> R<()> {
     app.opener().reveal_item_in_dir(path).map_err(|x| x.to_string())
+}
+#[tauri::command]
+async fn open_downloads(app: AppHandle, n: State<'_, Node>) -> R<()> {
+    let dir = n.snapshot().settings.download_dir;
+    std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
+    app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>).map_err(|x| x.to_string())
 }
 #[tauri::command]
 async fn open_url(app: AppHandle, url: String) -> R<()> {
@@ -307,7 +314,7 @@ pub fn run() {
             get_snapshot, get_timeline, clear_timeline, refresh, pair, guest_connect, submit_code, cancel_pair,
             resolve_guest, resolve_offer, cancel_transfer, send_files, send_text, send_clipboard, copy_text,
             set_clipboard_sync, disconnect, forget, speedtest, update_settings, notes_list, note_save, note_delete,
-            guest_web_start, guest_web_add, guest_web_text, guest_web_stop, reveal, open_url, get_autostart, set_autostart
+            guest_web_start, guest_web_add, guest_web_text, guest_web_stop, reveal, open_downloads, open_url, get_autostart, set_autostart
         ])
         .run(tauri::generate_context!())
         .expect("не удалось запустить приложение");

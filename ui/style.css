@@ -100,6 +100,7 @@ h1,h2,h3,p{margin:0}
 .file.bad .sub{color:var(--bad)}
 .bar{height:4px;background:var(--rule);margin:7px 0 3px}
 .bar i{display:block;height:100%;background:var(--signal);width:0}
+.bar.paused i{background:var(--pencil)}
 
 /* Поле ввода */
 .composer{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;padding:12px 24px 16px;border-top:1px solid var(--rule);background:var(--sheet);align-items:end}
@@ -107,6 +108,11 @@ h1,h2,h3,p{margin:0}
 .composer textarea:focus{border-color:var(--pencil);outline:none}
 .composer .left,.composer .right{display:flex;gap:6px}
 .field-hint{grid-column:1/-1;font-size:13px;color:var(--pencil)}
+.composer-opts{grid-column:1/-1;display:flex;gap:6px 18px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--pencil)}
+.composer-opts .check{font-size:13.5px;color:var(--chalk)}
+.list-row .row-acts{display:flex;gap:10px;align-items:center}
+.list-row .row-acts button{background:none;border:0;padding:0;color:var(--pencil);cursor:pointer;text-decoration:underline;text-underline-offset:3px;font-size:13px}
+.list-row .row-acts button:hover{color:var(--chalk)}
 
 /* Как подключить */
 .ways{display:grid;grid-template-columns:1fr 1fr;margin-top:26px;border-top:1px solid var(--rule-strong);max-width:720px}

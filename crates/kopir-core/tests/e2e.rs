@@ -222,6 +222,285 @@ async fn folder_transfer_is_exact_and_names_do_not_collide() {
     assert!(!walk(&b.inbox()).iter().any(|p| p.to_string_lossy().ends_with(".kopirpart")));
 }
 
+impl T {
+    /// Как `wait`, но с явным сроком: докачка гигабайта в отладочной сборке не укладывается в 25 с.
+    async fn wait_for<R>(&mut self, secs: u64, mut f: impl FnMut(&Event) -> Option<R>) -> R {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            loop {
+                let e = self.rx.recv().await.expect("узел остановился");
+                if let Some(r) = f(&e) {
+                    return r;
+                }
+            }
+        })
+        .await
+        .expect("событие не пришло")
+    }
+
+    async fn state(&mut self, id: &str, want: TransferState, secs: u64) -> TransferInfo {
+        self.wait_for(secs, |e| match e {
+            Event::Transfer { transfer } if transfer.id == id && transfer.state == want => Some(transfer.clone()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+fn parts(p: &Path) -> Vec<PathBuf> {
+    walk(p).into_iter().filter(|p| p.to_string_lossy().ends_with(".kopirpart")).collect()
+}
+
+/// Пачка: мелкий файл и большой. Обрыв посреди большого.
+async fn start_and_cut(a: &mut T, b: &mut T, batch: bool) -> (String, String, u64) {
+    let dir = a.src().join("пачка");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("а.txt"), "первый").unwrap();
+    std::fs::File::create(dir.join("фильм.bin")).unwrap().set_len(1_200_000_000).unwrap();
+    let id = a.node.send_files_with(&b.node.id(), vec![dir], batch).await.unwrap();
+    let rid = b
+        .wait_for(60, |e| match e {
+            Event::Transfer { transfer } if transfer.dir == Direction::In && transfer.state == TransferState::Active && transfer.done > 250_000_000 => Some(transfer.id.clone()),
+            _ => None,
+        })
+        .await;
+    b.node.disconnect(&a.node.id());
+    a.state(&id, TransferState::Paused, 30).await;
+    let pb = b.state(&rid, TransferState::Paused, 30).await;
+    (id, rid, pb.done)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_transfer_resumes_by_itself() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (id, rid, got) = start_and_cut(&mut a, &mut b, true).await;
+    assert_eq!(parts(&b.inbox()).len(), 1, "недокачанный файл остался: {:?}", walk(&b.inbox()));
+
+    // Устройства переподключаются сами, передача идёт с того же места, а не с нуля.
+    let first = b
+        .wait_for(60, |e| match e {
+            Event::Transfer { transfer } if transfer.id == rid && transfer.state == TransferState::Active && transfer.done > 1000 => Some(transfer.done),
+            _ => None,
+        })
+        .await;
+    assert!(first >= got * 9 / 10, "продолжилось с {first}, а было получено {got}");
+    assert_eq!(a.state(&id, TransferState::Done, 120).await.state, TransferState::Done);
+    let r = b.state(&rid, TransferState::Done, 120).await;
+    assert!(r.error.is_none());
+
+    // Всё в той же папке пачки, без дублей «(1)» и хвостов.
+    let dirs = batch_dirs(&b.inbox());
+    assert_eq!(dirs.len(), 1, "{:?}", walk(&b.inbox()));
+    let pack = dirs[0].join("пачка");
+    assert_eq!(std::fs::read(pack.join("а.txt")).unwrap(), "первый".as_bytes());
+    assert_eq!(std::fs::metadata(pack.join("фильм.bin")).unwrap().len(), 1_200_000_000);
+    assert_eq!(walk(&b.inbox()).len(), 4, "{:?}", walk(&b.inbox()));
+    assert!(parts(&b.inbox()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_survives_receiver_restart() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let dir = a.src().join("пачка");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::File::create(dir.join("фильм.bin")).unwrap().set_len(1_200_000_000).unwrap();
+    let id = a.node.send_files(&b.node.id(), vec![dir]).await.unwrap();
+    let rid = b
+        .wait_for(60, |e| match e {
+            Event::Transfer { transfer } if transfer.dir == Direction::In && transfer.state == TransferState::Active && transfer.done > 250_000_000 => Some(transfer.id.clone()),
+            _ => None,
+        })
+        .await;
+    // Получателя закрыли посреди передачи и открыли снова.
+    b.node.shutdown();
+    a.state(&id, TransferState::Paused, 30).await;
+    let T { node, rx, dir: bdir, addr } = b;
+    drop(rx);
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+    let (node, rx) = Node::start(cfg(bdir.path(), port)).await.unwrap();
+    assert_eq!(node.port(), port, "порт освободился");
+    let mut b = T { node, rx, dir: bdir, addr };
+    let shown = b.node.timeline(&a.node.id()).into_iter().find_map(|i| match i.body {
+        TimelineBody::Files { transfer } if transfer.id == rid => Some(transfer.state),
+        _ => None,
+    });
+    assert_eq!(shown, Some(TransferState::Paused), "после перезапуска передача ждёт продолжения");
+    assert_eq!(a.state(&id, TransferState::Done, 120).await.state, TransferState::Done);
+    assert_eq!(b.state(&rid, TransferState::Done, 120).await.state, TransferState::Done);
+    assert_eq!(std::fs::metadata(b.inbox().join("пачка/фильм.bin")).unwrap().len(), 1_200_000_000);
+    assert!(parts(&b.inbox()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_cancels_paused_transfer() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (id, rid, _) = start_and_cut(&mut a, &mut b, false).await;
+    b.node.cancel_transfer(&rid);
+    assert_eq!(b.state(&rid, TransferState::Canceled, 10).await.state, TransferState::Canceled);
+    assert!(parts(&b.inbox()).is_empty(), "{:?}", walk(&b.inbox()));
+    // Отправитель узнаёт об отмене, когда снова на связи, и не начинает заново.
+    assert_eq!(a.state(&id, TransferState::Canceled, 60).await.state, TransferState::Canceled);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(parts(&b.inbox()).is_empty());
+    assert!(!b.inbox().join("пачка").join("фильм.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sender_cancels_paused_transfer() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (id, rid, _) = start_and_cut(&mut a, &mut b, true).await;
+    a.node.cancel_transfer(&id);
+    assert_eq!(a.state(&id, TransferState::Canceled, 10).await.state, TransferState::Canceled);
+    // Получатель удаляет недокачанное, как только узнаёт.
+    assert_eq!(b.state(&rid, TransferState::Canceled, 60).await.state, TransferState::Canceled);
+    assert!(parts(&b.inbox()).is_empty(), "{:?}", walk(&b.inbox()));
+    assert!(!walk(&b.inbox()).iter().any(|p| p.ends_with("фильм.bin")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn week_old_paused_transfers_are_cleaned_up() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let (id, rid, _) = start_and_cut(&mut a, &mut b, true).await;
+    a.node.cleanup_resume_older_than(Duration::ZERO);
+    b.node.cleanup_resume_older_than(Duration::ZERO);
+    let ta = a.state(&id, TransferState::Failed, 10).await;
+    assert!(ta.error.unwrap().contains("неделю"));
+    b.state(&rid, TransferState::Failed, 10).await;
+    assert!(parts(&b.inbox()).is_empty());
+    assert!(batch_dirs(&b.inbox()).iter().all(|d| !walk(d).iter().any(|p| p.ends_with("фильм.bin"))));
+    // И ничего не продолжается после переподключения.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(parts(&b.inbox()).is_empty(), "{:?}", walk(&b.inbox()));
+}
+
+/// Папки с датой и временем прямо в папке загрузок.
+fn batch_dirs(inbox: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(inbox)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with("20")).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_mode_puts_each_send_into_its_own_dated_folder() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let peer = b.node.id();
+    for n in ["один.txt", "два.txt"] {
+        std::fs::write(a.src().join(n), n).unwrap();
+    }
+    let both = vec![a.src().join("один.txt"), a.src().join("два.txt")];
+
+    let id = a.node.send_files_with(&peer, both.clone(), true).await.unwrap();
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Done);
+    let r1 = b.done(None).await;
+    let id = a.node.send_files_with(&peer, both.clone(), true).await.unwrap();
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Done);
+    let r2 = b.done(None).await;
+
+    let dirs = batch_dirs(&b.inbox());
+    assert_eq!(dirs.len(), 2, "две пачки — две папки: {:?}", walk(&b.inbox()));
+    for d in &dirs {
+        assert_eq!(std::fs::read(d.join("один.txt")).unwrap(), "один.txt".as_bytes());
+        assert_eq!(std::fs::read(d.join("два.txt")).unwrap(), "два.txt".as_bytes());
+    }
+    // «Показать в папке» ведёт внутрь папки пачки.
+    for r in [r1, r2] {
+        let s = r.saved_to.unwrap();
+        assert!(dirs.iter().any(|d| s.parent() == Some(d.as_path())), "{s:?}");
+    }
+
+    // Без режима пачки — по-старому, в общую папку.
+    let id = a.node.send_files(&peer, both).await.unwrap();
+    a.done(Some(&id)).await;
+    assert!(b.inbox().join("один.txt").is_file());
+    assert_eq!(batch_dirs(&b.inbox()).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn canceled_batch_leaves_no_empty_dated_folder() {
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let src = a.src().join("огромный.bin");
+    std::fs::File::create(&src).unwrap().set_len(3_000_000_000).unwrap();
+    let id = a.node.send_files_with(&b.node.id(), vec![src], true).await.unwrap();
+    a.wait(|e| matches!(e, Event::Transfer { transfer } if transfer.state == TransferState::Active && transfer.done > 0).then_some(())).await;
+    a.node.cancel_transfer(&id);
+    assert_eq!(a.done(Some(&id)).await.state, TransferState::Canceled);
+    b.done(None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(walk(&b.inbox()).is_empty(), "{:?}", walk(&b.inbox()));
+}
+
+/// Настоящий большой файл целиком через QUIC с проверкой содержимого.
+/// Не входит в обычный прогон: `KOPIR_BIG_GB=10 cargo test -p kopir-core --release big_file -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn big_file_arrives_intact() {
+    use std::io::{Read, Write};
+    let gb: u64 = std::env::var("KOPIR_BIG_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut a = node("A").await;
+    let mut b = node("B").await;
+    pair(&mut a, &mut b).await;
+    let src = a.src().join("большой.bin");
+    // Неповторяющиеся данные: блок 1 МБ с номером в начале, чтобы перестановка или потеря куска не прошли.
+    let want = {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&src).unwrap());
+        let mut h = blake3::Hasher::new();
+        let mut block: Vec<u8> = (0..1024 * 1024u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        for i in 0..gb * 1024 {
+            block[..8].copy_from_slice(&i.to_le_bytes());
+            f.write_all(&block).unwrap();
+            h.update(&block);
+        }
+        f.flush().unwrap();
+        h.finalize()
+    };
+    let t0 = std::time::Instant::now();
+    let id = a.node.send_files(&b.node.id(), vec![src.clone()]).await.unwrap();
+    let t = tokio::time::timeout(Duration::from_secs(3600), async {
+        loop {
+            if let Some(Event::Transfer { transfer }) = a.rx.recv().await {
+                if transfer.id == id && transfer.state.finished() {
+                    return transfer;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let secs = t0.elapsed().as_secs_f64();
+    assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
+    std::fs::remove_file(&src).unwrap();
+    let got = b.inbox().join("большой.bin");
+    let mut h = blake3::Hasher::new();
+    let mut f = std::fs::File::open(&got).unwrap();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    assert_eq!(h.finalize(), want, "содержимое совпало байт в байт");
+    println!("{gb} ГБ за {secs:.0} с, {:.0} МБ/с", (gb * 1024) as f64 / secs);
+}
+
 fn walk(p: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     if let Ok(d) = std::fs::read_dir(p) {
@@ -518,6 +797,28 @@ async fn guest_web_page_token_claim_upload_download() {
     assert_eq!(st, 204);
     assert_eq!(std::fs::read(host.inbox().join("evil.txt")).unwrap(), b"abc", "путь срезан до имени");
     assert!(!host.dir.path().join("evil.txt").exists());
+
+    // Пачка с телефона: файлы с одной меткой в одной папке с датой, новая метка — новая папка.
+    for (name, batch) in [("1.txt", "aaa"), ("2.txt", "aaa"), ("3.txt", "bbb")] {
+        let (st, _) = http(me, port, &format!("POST /{token}/upload?name={name}&size=1&batch={batch} HTTP/1.1"), b"x").await;
+        assert_eq!(st, 204);
+    }
+    let dirs = batch_dirs(&host.inbox());
+    assert_eq!(dirs.len(), 2, "{:?}", walk(&host.inbox()));
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    let mut got: Vec<Vec<String>> = dirs.iter().map(|d| names(d)).collect();
+    got.sort();
+    assert_eq!(got, vec![vec!["1.txt".to_string(), "2.txt".to_string()], vec!["3.txt".to_string()]]);
+    let rec = host.node.snapshot().guest.unwrap().received;
+    assert!(rec.iter().all(|r| r.finished && r.path.is_file()), "путь для «Показать в папке» указывает на файл");
+    // Метка с мусором игнорируется: файл ложится в общую папку, а не куда-то наружу.
+    let (st, _) = http(me, port, &format!("POST /{token}/upload?name=4.txt&size=1&batch=..%2F..%2Fx HTTP/1.1"), b"x").await;
+    assert_eq!(st, 204);
+    assert!(host.inbox().join("4.txt").is_file());
 
     let (st, _) = http(me, port, &format!("POST /{token}/text HTTP/1.1"), "ссылка".as_bytes()).await;
     assert_eq!(st, 204);

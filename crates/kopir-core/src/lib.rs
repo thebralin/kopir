@@ -8,6 +8,7 @@ pub mod net;
 pub mod node;
 pub mod notes;
 pub mod proto;
+pub mod resume;
 pub mod sanitize;
 pub mod store;
 pub mod tls;

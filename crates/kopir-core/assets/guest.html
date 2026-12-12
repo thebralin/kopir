@@ -28,6 +28,9 @@ textarea{width:100%;min-height:76px;background:var(--deep);color:var(--text);bor
 .msg.me{border-left-color:var(--signal)}
 .actions{display:flex;justify-content:flex-end;margin-top:8px;gap:8px}
 .gone{margin-top:30vh;text-align:center}
+.opt{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:15px;cursor:pointer}
+.opt input{width:20px;height:20px;accent-color:var(--signal);margin:0}
+.msg a{color:var(--signal)}
 :focus-visible{outline:2px solid var(--signal);outline-offset:2px}
 </style>
 </head>
@@ -39,6 +42,8 @@ textarea{width:100%;min-height:76px;background:var(--deep);color:var(--text);bor
   <h2>Отправить файлы</h2>
   <label class="drop" tabindex="0"><strong>Выбрать файлы</strong><span class="muted">или перетащить сюда</span>
     <input id="pick" type="file" multiple></label>
+  <label class="opt"><input type="checkbox" id="batch">Сложить в отдельную папку с датой и временем</label>
+  <p class="muted">Большие файлы: не блокируйте экран, пока идёт отправка.</p>
   <div id="uploads"></div>
 
   <h2>Файлы для вас</h2>
@@ -53,29 +58,36 @@ textarea{width:100%;min-height:76px;background:var(--deep);color:var(--text);bor
 const $=s=>document.querySelector(s), base=location.pathname.replace(/\/?$/,'/');
 const size=n=>{if(n<1024)return n+' Б';const u=['КБ','МБ','ГБ','ТБ'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(n<10?1:0)+' '+u[i]};
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
-let lastFiles='',lastTexts='';
+let lastFiles='',lastTexts='',batchTouched=false;
+const isUrl=t=>/^https?:\/\/\S+$/i.test(t.trim());
+function textEl(x){const m=el('div','msg'+(x.fromGuest?' me':''));
+  if(isUrl(x.text)){const a=el('a',null,x.text.trim());a.href=x.text.trim();a.target='_blank';a.rel='noopener noreferrer';m.append(a)}else m.textContent=x.text;return m}
+$('#batch').onchange=()=>{batchTouched=true};
 async function poll(){
   try{
     const r=await fetch(base+'state');
     if(!r.ok)throw 0;
     const s=await r.json();
     $('#host').textContent=s.host;document.title=s.host+', Көпір';
+    if(!batchTouched)$('#batch').checked=!!s.batchFolders;
     const f=JSON.stringify(s.files);
     if(f!==lastFiles){lastFiles=f;const box=$('#files');
       if(s.files.length){box.replaceChildren(...s.files.map(x=>{const r=el('div','row');r.append(el('span','n',x.name),el('span','s',size(x.size)));
         const a=el('a','btn','Скачать');a.href=base+'file/'+x.id;r.append(a);return r}))}}
     const t=JSON.stringify(s.texts);
-    if(t!==lastTexts){lastTexts=t;$('#texts').replaceChildren(...s.texts.map(x=>el('div','msg'+(x.fromGuest?' me':''),x.text)))}
+    if(t!==lastTexts){lastTexts=t;$('#texts').replaceChildren(...s.texts.map(textEl))}
   }catch(e){document.body.replaceChildren(Object.assign(el('main','gone'),{textContent:'Сессия закрыта. Попросите новый QR-код.'}));clearInterval(timer)}
 }
-function upload(file){return new Promise(done=>{
+function upload(file,batch){return new Promise(done=>{
   const row=el('div','row'),n=el('div','n',file.name),bar=el('div','bar'),i=el('i');bar.append(i);n.append(bar);
   const st=el('span','s',size(file.size));row.append(n,st);$('#uploads').append(row);
-  const x=new XMLHttpRequest();x.open('POST',base+'upload?name='+encodeURIComponent(file.name)+'&size='+file.size);
+  const x=new XMLHttpRequest();x.open('POST',base+'upload?name='+encodeURIComponent(file.name)+'&size='+file.size+(batch?'&batch='+batch:''));
   x.upload.onprogress=e=>{i.style.width=(e.loaded/e.total*100)+'%'};
   x.onload=()=>{st.textContent=x.status<300?'Отправлено':'Ошибка';i.style.width='100%';done()};
   x.onerror=()=>{st.textContent='Обрыв связи';done()};x.send(file)})}
-async function queue(list){for(const f of list)await upload(f)}
+// Один выбор файлов — одна пачка: её файлы лягут в общую папку с датой и временем.
+const newBatch=()=>Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10);
+async function queue(list){if(!list.length)return;const b=$('#batch').checked?newBatch():null;for(const f of list)await upload(f,b)}
 $('#pick').onchange=e=>{queue([...e.target.files]);e.target.value=''};
 const drop=$('.drop');drop.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')$('#pick').click()});
 addEventListener('dragover',e=>e.preventDefault());addEventListener('drop',e=>{e.preventDefault();queue([...e.dataTransfer.files])});

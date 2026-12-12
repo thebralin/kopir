@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "kopir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "blake3",
@@ -2284,11 +2284,12 @@ dependencies = [
 
 [[package]]
 name = "kopir-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake3",
  "bytes",
+ "chrono",
  "fs4",
  "futures-util",
  "gethostname",

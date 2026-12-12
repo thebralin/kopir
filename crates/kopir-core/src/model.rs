@@ -12,6 +12,9 @@ pub struct Settings {
     pub auto_accept: bool,
     pub notifications: bool,
     pub close_to_tray: bool,
+    /// Каждая пачка файлов ложится в свою папку с датой и временем.
+    /// При прямой передаче решает отправитель, у гостевой страницы это значение по умолчанию.
+    pub batch_folders: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +26,7 @@ impl Default for Settings {
             auto_accept: true,
             notifications: true,
             close_to_tray: true,
+            batch_folders: false,
         }
     }
 }
@@ -102,6 +106,8 @@ pub enum TransferState {
     Failed,
     Rejected,
     Canceled,
+    /// Связь прервалась, передача продолжится сама, когда устройство снова будет на связи.
+    Paused,
 }
 
 impl TransferState {

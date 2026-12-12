@@ -6,6 +6,7 @@ use crate::identity::{short_id, Identity};
 use crate::model::*;
 use crate::notes::{Note, NotesDb};
 use crate::proto::*;
+use crate::resume::{in_key, DropNotice, InEntry, OutEntry, ResumeDb, KEEP};
 use crate::store::JsonFile;
 use crate::{err, net, now_ms, tls, transfer, Error, Result};
 use rand::Rng;
@@ -111,6 +112,11 @@ pub(crate) struct State {
     dialing: HashSet<String>,
     dial_pause: HashMap<String, Instant>,
     guest_web: Option<Arc<GuestWeb>>,
+    resume: JsonFile<ResumeDb>,
+    /// Исходящие передачи, которые идут прямо сейчас (в том числе продолжения).
+    running: HashSet<String>,
+    /// Входящие передачи по ключу журнала, которые идут прямо сейчас.
+    receiving: HashSet<String>,
 }
 
 pub struct Inner {
@@ -216,7 +222,29 @@ impl Node {
         let _ = settings.save();
 
         let timeline_path = cfg.data_dir.join("timeline.json");
-        let timeline: Vec<TimelineItem> = std::fs::read(&timeline_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut timeline: Vec<TimelineItem> = std::fs::read(&timeline_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut resume: JsonFile<ResumeDb> = JsonFile::load(cfg.data_dir.join("resume.json"));
+        // Приложение закрыли посреди передачи: то, что есть в журнале, продолжится само.
+        for e in resume.value.outbox.values_mut() {
+            e.info.state = TransferState::Paused;
+        }
+        for item in timeline.iter_mut() {
+            if let TimelineBody::Files { transfer: t } = &mut item.body {
+                if t.state.finished() {
+                    continue;
+                }
+                let paused = resume.value.outbox.contains_key(&t.id) || resume.value.inbox.values().any(|e| e.info.id == t.id && !e.canceled);
+                t.speed = 0.0;
+                t.current = None;
+                if paused {
+                    t.state = TransferState::Paused;
+                } else {
+                    t.state = TransferState::Failed;
+                    t.error = Some("прервано: приложение было закрыто".into());
+                }
+            }
+        }
+        let _ = resume.save();
 
         let state = State {
             trusted: JsonFile::load(cfg.data_dir.join("trusted.json")),
@@ -236,6 +264,9 @@ impl Node {
             dialing: HashSet::new(),
             dial_pause: HashMap::new(),
             guest_web: None,
+            resume,
+            running: HashSet::new(),
+            receiving: HashSet::new(),
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
@@ -253,6 +284,8 @@ impl Node {
             cfg,
         });
 
+        inner.persist_timeline();
+        inner.cleanup_resume(KEEP);
         tokio::spawn(accept_loop(inner.clone()));
         tokio::spawn(housekeeping(inner.clone()));
         if inner.cfg.discovery {
@@ -355,14 +388,30 @@ impl Node {
         }
     }
 
+    /// Отмена идущей передачи или той, что стоит на паузе после обрыва.
     pub fn cancel_transfer(&self, id: &str) {
-        let st = self.inner.lock();
-        if let Some(c) = st.cancels.get(id) {
-            c.cancel();
+        {
+            let st = self.inner.lock();
+            if let Some(c) = st.cancels.get(id) {
+                c.cancel();
+                return;
+            }
         }
+        self.inner.drop_paused(id);
+    }
+
+    /// Недельная чистка с произвольным сроком. Для тестов.
+    #[doc(hidden)]
+    pub fn cleanup_resume_older_than(&self, age: Duration) {
+        self.inner.cleanup_resume(age);
     }
 
     pub async fn send_files(&self, peer: &str, paths: Vec<PathBuf>) -> Result<String> {
+        self.send_files_with(peer, paths, false).await
+    }
+
+    /// `batch`: получатель сложит пачку в отдельную папку с датой и временем.
+    pub async fn send_files_with(&self, peer: &str, paths: Vec<PathBuf>, batch: bool) -> Result<String> {
         let conn = self.inner.conn(peer)?;
         let p2 = paths.clone();
         let items = tokio::task::spawn_blocking(move || transfer::expand(&p2)).await.map_err(|e| Error::Msg(e.to_string()))??;
@@ -372,7 +421,7 @@ impl Node {
         let id = info.id.clone();
         let cancel = CancellationToken::new();
         self.inner.transfer_register(&info, cancel.clone());
-        tokio::spawn(transfer::send(self.inner.clone(), conn, info, items, cancel));
+        tokio::spawn(transfer::send_with(self.inner.clone(), conn, info, items, batch, cancel));
         Ok(id)
     }
 
@@ -436,6 +485,7 @@ impl Node {
             st.timeline.retain(|i| i.peer != peer);
             st.sessions.get(peer).map(|s| s.conn.clone())
         };
+        self.inner.drop_peer_resume(peer);
         self.inner.persist_timeline();
         if let Some(c) = conn {
             let _ = send_msg(&c, &Msg::Unpair).await;
@@ -775,6 +825,227 @@ impl Inner {
         self.lock().cancels.remove(id);
     }
 
+    /* Докачка: журнал на диске и что сейчас идёт */
+
+    pub(crate) fn is_trusted(&self, peer: &str) -> bool {
+        self.lock().trusted.value.peers.contains_key(peer)
+    }
+
+    pub(crate) fn running_add(&self, id: &str) {
+        self.lock().running.insert(id.to_string());
+    }
+
+    pub(crate) fn running_done(&self, id: &str) {
+        self.lock().running.remove(id);
+    }
+
+    pub(crate) fn outbox_put(&self, e: OutEntry) {
+        let mut st = self.lock();
+        st.resume.value.outbox.insert(e.info.id.clone(), e);
+        let _ = st.resume.save();
+    }
+
+    pub(crate) fn outbox_has(&self, id: &str) -> bool {
+        self.lock().resume.value.outbox.contains_key(id)
+    }
+
+    pub(crate) fn outbox_remove(&self, id: &str) {
+        let mut st = self.lock();
+        if st.resume.value.outbox.remove(id).is_some() {
+            let _ = st.resume.save();
+        }
+    }
+
+    pub(crate) fn outbox_pause(&self, id: &str, info: &TransferInfo) {
+        let mut st = self.lock();
+        if let Some(e) = st.resume.value.outbox.get_mut(id) {
+            e.info = info.clone();
+            e.updated = now_ms();
+            let _ = st.resume.save();
+        }
+    }
+
+    pub(crate) fn inbox_get(&self, key: &str) -> Option<InEntry> {
+        self.lock().resume.value.inbox.get(key).cloned()
+    }
+
+    pub(crate) fn inbox_put(&self, key: &str, e: InEntry) {
+        let mut st = self.lock();
+        st.resume.value.inbox.insert(key.to_string(), e);
+        let _ = st.resume.save();
+    }
+
+    pub(crate) fn inbox_remove(&self, key: &str) {
+        let mut st = self.lock();
+        if st.resume.value.inbox.remove(key).is_some() {
+            let _ = st.resume.save();
+        }
+    }
+
+    /// Занимает ключ входящей передачи. `false`, если прошлая попытка ещё не закончилась.
+    pub(crate) fn receiving_try(&self, key: &str) -> bool {
+        self.lock().receiving.insert(key.to_string())
+    }
+
+    pub(crate) fn receiving_done(&self, key: &str) {
+        self.lock().receiving.remove(key);
+    }
+
+    /// Продолжение: элемент ленты уже есть, обновляем его, а не создаём новый.
+    pub(crate) fn transfer_resume_register(&self, info: &TransferInfo, cancel: CancellationToken) {
+        {
+            let mut st = self.lock();
+            st.transfers.insert(info.id.clone(), info.clone());
+            st.cancels.insert(info.id.clone(), cancel);
+        }
+        self.emit(Event::Transfer { transfer: info.clone() });
+    }
+
+    fn finish_as(&self, mut info: TransferInfo, state: TransferState, error: Option<String>) {
+        info.state = state;
+        info.error = error;
+        info.speed = 0.0;
+        info.current = None;
+        self.transfer_finished(&info);
+    }
+
+    /// Отмена передачи, стоящей на паузе. Другой стороне сообщаем, чтобы она не ждала.
+    fn drop_paused(self: &Arc<Self>, id: &str) {
+        let out = {
+            let mut st = self.lock();
+            if st.running.contains(id) {
+                None
+            } else {
+                let e = st.resume.value.outbox.remove(id);
+                if e.is_some() {
+                    let _ = st.resume.save();
+                }
+                e
+            }
+        };
+        if let Some(e) = out {
+            self.notify_drop(&e.info.peer, id);
+            self.finish_as(e.info, TransferState::Canceled, None);
+            return;
+        }
+        let incoming = {
+            let mut st = self.lock();
+            let key = st.resume.value.inbox.iter().find(|(_, e)| e.info.id == id && !e.canceled).map(|(k, _)| k.clone());
+            match key {
+                Some(k) if !st.receiving.contains(&k) => {
+                    // Остаётся отметка: если отправитель вернётся раньше нашего сообщения,
+                    // продолжение будет отклонено, а не начнётся заново.
+                    let e = st.resume.value.inbox.get_mut(&k).expect("ключ только что найден");
+                    let snapshot = e.clone();
+                    e.canceled = true;
+                    e.files.clear();
+                    e.updated = now_ms();
+                    let _ = st.resume.save();
+                    Some(snapshot)
+                }
+                _ => None,
+            }
+        };
+        if let Some(e) = incoming {
+            e.discard_parts();
+            self.notify_drop(&e.peer, &e.offer_id);
+            self.finish_as(e.info, TransferState::Canceled, None);
+        }
+    }
+
+    fn notify_drop(&self, peer: &str, id: &str) {
+        match self.conn(peer) {
+            Ok(c) => {
+                let id = id.to_string();
+                tokio::spawn(async move {
+                    let _ = send_msg(&c, &Msg::DropResume { id }).await;
+                });
+            }
+            Err(_) => {
+                let mut st = self.lock();
+                st.resume.value.drops.push(DropNotice { peer: peer.to_string(), id: id.to_string(), ts: now_ms() });
+                let _ = st.resume.save();
+            }
+        }
+    }
+
+    /// Другая сторона отменила прерванную передачу.
+    fn peer_dropped_resume(&self, peer: &str, id: &str) {
+        let key = in_key(peer, id);
+        let (out, inc, cancel) = {
+            let mut st = self.lock();
+            let out = match st.resume.value.outbox.get(id) {
+                Some(e) if e.info.peer == peer => st.resume.value.outbox.remove(id),
+                _ => None,
+            };
+            let inc = st.resume.value.inbox.remove(&key);
+            let _ = st.resume.save();
+            let running_id = out.as_ref().map(|e| e.info.id.clone()).filter(|i| st.running.contains(i)).or_else(|| inc.as_ref().filter(|_| st.receiving.contains(&key)).map(|e| e.info.id.clone()));
+            let cancel = running_id.and_then(|i| st.cancels.get(&i).cloned());
+            (out, inc, cancel)
+        };
+        if let Some(c) = cancel {
+            c.cancel();
+            return;
+        }
+        if let Some(e) = out {
+            self.finish_as(e.info, TransferState::Canceled, None);
+        }
+        if let Some(e) = inc {
+            e.discard_parts();
+            if !e.canceled {
+                self.finish_as(e.info, TransferState::Canceled, None);
+            }
+        }
+    }
+
+    /// Устройство забыто: его недокачанное больше никогда не продолжится.
+    fn drop_peer_resume(&self, peer: &str) {
+        let inc: Vec<InEntry> = {
+            let mut st = self.lock();
+            let db = &mut st.resume.value;
+            db.outbox.retain(|_, e| e.info.peer != peer);
+            db.drops.retain(|d| d.peer != peer);
+            let keys: Vec<String> = db.inbox.iter().filter(|(_, e)| e.peer == peer).map(|(k, _)| k.clone()).collect();
+            let inc = keys.iter().filter_map(|k| db.inbox.remove(k)).collect();
+            let _ = st.resume.save();
+            inc
+        };
+        for e in inc {
+            e.discard_parts();
+        }
+    }
+
+    /// Всё, что не продолжилось за `age`, удаляется.
+    pub(crate) fn cleanup_resume(&self, age: Duration) {
+        let cutoff = now_ms().saturating_sub(age.as_millis() as u64);
+        let (outs, ins) = {
+            let mut st = self.lock();
+            let st = &mut *st;
+            let db = &mut st.resume.value;
+            let old_out: Vec<String> = db.outbox.iter().filter(|(id, e)| e.updated <= cutoff && !st.running.contains(*id)).map(|(k, _)| k.clone()).collect();
+            let old_in: Vec<String> = db.inbox.iter().filter(|(k, e)| e.updated <= cutoff && !st.receiving.contains(*k)).map(|(k, _)| k.clone()).collect();
+            let outs: Vec<OutEntry> = old_out.iter().filter_map(|k| db.outbox.remove(k)).collect();
+            let ins: Vec<InEntry> = old_in.iter().filter_map(|k| db.inbox.remove(k)).collect();
+            let drops = db.drops.len();
+            db.drops.retain(|d| d.ts > cutoff);
+            if !outs.is_empty() || !ins.is_empty() || drops != db.drops.len() {
+                let _ = st.resume.save();
+            }
+            (outs, ins)
+        };
+        let why = "докачка отменена: устройство не выходило на связь неделю";
+        for e in outs {
+            self.finish_as(e.info, TransferState::Failed, Some(why.into()));
+        }
+        for e in ins {
+            e.discard_parts();
+            if !e.canceled {
+                self.finish_as(e.info, TransferState::Failed, Some(why.into()));
+            }
+        }
+    }
+
     pub(crate) fn ask_offer(&self, info: &TransferInfo, from: &str) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
         self.lock().offers.insert(info.id.clone(), tx);
@@ -945,6 +1216,35 @@ async fn housekeeping(inner: Arc<Inner>) {
                 }
                 i.lock().dialing.remove(&id);
             });
+        }
+        // Прерванные передачи продолжаются сами, как только устройство снова на связи.
+        let (jobs, drops) = {
+            let mut st = inner.lock();
+            let st = &mut *st;
+            let online = |p: &str| st.sessions.get(p).is_some_and(|s| s.kind == PeerKind::Trusted);
+            let jobs: Vec<OutEntry> = st.resume.value.outbox.values().filter(|e| !st.running.contains(&e.info.id) && online(&e.info.peer)).cloned().collect();
+            for j in &jobs {
+                st.running.insert(j.info.id.clone());
+            }
+            let (ready, rest): (Vec<DropNotice>, Vec<DropNotice>) = std::mem::take(&mut st.resume.value.drops).into_iter().partition(|d| online(&d.peer));
+            st.resume.value.drops = rest;
+            if !ready.is_empty() {
+                let _ = st.resume.save();
+            }
+            (jobs, ready)
+        };
+        for e in jobs {
+            tokio::spawn(transfer::resume_send(inner.clone(), e));
+        }
+        for d in drops {
+            if let Ok(c) = inner.conn(&d.peer) {
+                tokio::spawn(async move {
+                    let _ = send_msg(&c, &Msg::DropResume { id: d.id }).await;
+                });
+            }
+        }
+        if n % 1200 == 0 {
+            inner.cleanup_resume(KEEP); // раз в час смотрим, что пролежало неделю
         }
         if n % 5 == 0 {
             inner.emit(Event::Changed); // свежий RTT
@@ -1351,10 +1651,12 @@ async fn handle_msg(inner: Arc<Inner>, s: SessionRef, m: Msg) {
                     x.conn.close(0u32.into(), b"unpaired");
                 }
             }
+            inner.drop_peer_resume(&s.peer);
             inner.persist_timeline();
             inner.emit(Event::Unpaired { peer: s.peer.clone(), name });
             inner.emit(Event::Changed);
         }
+        Msg::DropResume { id } if trusted => inner.peer_dropped_resume(&s.peer, &id),
         _ => {}
     }
 }

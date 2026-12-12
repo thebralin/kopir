@@ -42,6 +42,8 @@ pub enum Msg {
     Notes { notes: Vec<Note> },
     Rename { name: String },
     Unpair,
+    /// Прерванную передачу `id` отменили: забыть её и удалить недокачанное.
+    DropResume { id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,12 +62,33 @@ pub struct Offer {
     pub id: String,
     pub title: String,
     pub items: Vec<OfferItem>,
+    /// Сложить пачку в отдельную папку с датой и временем. Старые версии поле не шлют.
+    #[serde(default)]
+    pub batch: bool,
+    /// Продолжение прерванной передачи с тем же `id`.
+    #[serde(default)]
+    pub resume: bool,
+}
+
+/// Что получатель уже имеет из файла `index`. `hash` — BLAKE3 первых `offset` байт;
+/// без хеша и с `offset` во весь размер файл готов и не отправляется.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Have {
+    pub index: u32,
+    pub offset: u64,
+    #[serde(default)]
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "t", rename_all_fields = "camelCase")]
 pub enum Answer {
-    Accept,
+    /// Пустой `have` не пишется: старые версии видят прежний `{"t":"accept"}`.
+    Accept {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        have: Vec<Have>,
+    },
     Reject { reason: String },
 }
 
@@ -74,6 +97,9 @@ pub enum Answer {
 pub struct FileHead {
     pub index: u32,
     pub error: Option<String>,
+    /// С какого байта идёт файл: 0 или то, что получатель прислал в `Have`.
+    #[serde(default)]
+    pub offset: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

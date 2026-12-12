@@ -16,14 +16,19 @@ use axum::Router;
 use futures_util::StreamExt;
 use rand::Rng;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// Сколько страница ещё живёт после последней передачи, если 30 минут уже вышли.
+const GRACE: Duration = Duration::from_secs(5 * 60);
+const MAX_BATCHES: usize = 1000;
 const PAGE: &str = include_str!("../assets/guest.html");
 
 #[derive(Default)]
@@ -32,6 +37,8 @@ struct Shared {
     texts: Vec<GuestText>,
     claimed: Option<IpAddr>,
     received: Vec<GuestReceived>,
+    /// Пачка с телефона → её папка с датой и временем.
+    batches: HashMap<String, PathBuf>,
 }
 
 pub struct GuestWeb {
@@ -39,9 +46,33 @@ pub struct GuestWeb {
     token: String,
     url: String,
     qr_svg: String,
-    expires_at: u64,
+    /// Сдвигается вперёд передачами: фильм на 10 ГБ не обрывается на 30-й минуте.
+    expires_at: AtomicU64,
+    /// Идущие загрузки и скачивания. Пока они есть, страница не закрывается по таймеру.
+    active: AtomicUsize,
     stop: CancellationToken,
     shared: Mutex<Shared>,
+}
+
+/// Отметка «идёт передача» на время жизни запроса.
+struct Busy(Arc<GuestWeb>);
+
+impl Busy {
+    fn new(web: &Arc<GuestWeb>) -> Self {
+        web.active.fetch_add(1, Ordering::SeqCst);
+        Self(web.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn valid_batch(b: &str) -> bool {
+    !b.is_empty() && b.len() <= 64 && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 fn qr(url: &str) -> Result<String> {
@@ -72,7 +103,8 @@ impl GuestWeb {
             qr_svg: qr(&url)?,
             url,
             token,
-            expires_at: now_ms() + LIFETIME.as_millis() as u64,
+            expires_at: AtomicU64::new(now_ms() + LIFETIME.as_millis() as u64),
+            active: AtomicUsize::new(0),
             stop: CancellationToken::new(),
             shared: Mutex::new(Shared::default()),
             inner: inner.clone(),
@@ -95,9 +127,16 @@ impl GuestWeb {
         });
         let timer = web.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(LIFETIME) => { timer.stop(); timer.inner.guest_web_ended(&timer); }
-                _ = timer.stop.cancelled() => {}
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = timer.stop.cancelled() => return,
+                }
+                if timer.active.load(Ordering::SeqCst) == 0 && now_ms() >= timer.expires_at.load(Ordering::SeqCst) {
+                    timer.stop();
+                    timer.inner.guest_web_ended(&timer);
+                    return;
+                }
             }
         });
         Ok(web)
@@ -105,6 +144,11 @@ impl GuestWeb {
 
     pub fn stop(&self) {
         self.stop.cancel();
+    }
+
+    /// После передачи страница живёт ещё минимум `GRACE`.
+    fn touch(&self) {
+        self.expires_at.fetch_max(now_ms() + GRACE.as_millis() as u64, Ordering::SeqCst);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -116,7 +160,7 @@ impl GuestWeb {
         GuestInfo {
             url: self.url.clone(),
             qr_svg: self.qr_svg.clone(),
-            expires_at: self.expires_at,
+            expires_at: self.expires_at.load(Ordering::SeqCst),
             claimed_by: s.claimed.map(|i| i.to_string()),
             files: s.files.iter().map(|(f, _)| f.clone()).collect(),
             texts: s.texts.clone(),
@@ -192,7 +236,8 @@ async fn state(State(web): State<Arc<GuestWeb>>) -> Response {
             "host": web.inner.settings().name,
             "files": s.files.iter().map(|(f, _)| f).collect::<Vec<_>>(),
             "texts": s.texts,
-            "expiresAt": web.expires_at,
+            "expiresAt": web.expires_at.load(Ordering::SeqCst),
+            "batchFolders": web.inner.settings().batch_folders,
         })
     };
     ([(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
@@ -205,11 +250,17 @@ async fn download(State(web): State<Arc<GuestWeb>>, Path((_t, id)): Path<(String
     let base = f.name.rsplit('/').next().unwrap_or("file");
     let encoded = percent_encoding::utf8_percent_encode(base, percent_encoding::NON_ALPHANUMERIC);
     let disposition = format!("attachment; filename*=UTF-8''{encoded}");
+    // Отметка живёт вместе с телом ответа и снимается, когда скачивание кончилось или оборвалось.
+    let busy = Busy::new(&web);
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024).map(move |c| {
+        let _ = &busy;
+        c
+    });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, f.size)
         .header(header::CONTENT_DISPOSITION, disposition)
-        .body(Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024)))
+        .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -226,20 +277,41 @@ async fn text(State(web): State<Arc<GuestWeb>>, body: String) -> StatusCode {
 struct UploadQuery {
     name: String,
     size: Option<u64>,
+    /// Метка пачки от страницы: файлы с одной меткой ложатся в одну папку с датой и временем.
+    batch: Option<String>,
 }
 
 async fn upload(State(web): State<Arc<GuestWeb>>, Query(q): Query<UploadQuery>, req: Request) -> Response {
     let Some(name) = safe_name(q.name.rsplit(['/', '\\']).next().unwrap_or("")) else {
         return (StatusCode::BAD_REQUEST, "Недопустимое имя файла").into_response();
     };
-    let dir = web.inner.settings().download_dir;
-    if std::fs::create_dir_all(&dir).is_err() {
+    let _busy = Busy::new(&web);
+    let base = web.inner.settings().download_dir;
+    if std::fs::create_dir_all(&base).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Папка загрузок недоступна").into_response();
     }
-    if let (Some(sz), Ok(free)) = (q.size, fs4::available_space(&dir)) {
+    if let (Some(sz), Ok(free)) = (q.size, fs4::available_space(&base)) {
         if free < sz.saturating_add(32 * 1024 * 1024) {
             return (StatusCode::INSUFFICIENT_STORAGE, "На устройстве мало места").into_response();
         }
+    }
+    let dir = match q.batch.as_deref().filter(|b| valid_batch(b)) {
+        Some(b) => {
+            let mut s = web.lock();
+            match s.batches.get(b) {
+                Some(d) => d.clone(),
+                None if s.batches.len() < MAX_BATCHES => {
+                    let d = crate::sanitize::batch_dir(&base);
+                    s.batches.insert(b.to_string(), d.clone());
+                    d
+                }
+                None => base.clone(),
+            }
+        }
+        None => base.clone(),
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Не удалось создать папку").into_response();
     }
     let target = unique_path(&dir.join(&name));
     let part = part_of(&target);
@@ -277,6 +349,9 @@ async fn upload(State(web): State<Arc<GuestWeb>>, Query(q): Query<UploadQuery>, 
     drop(file);
     if failed {
         let _ = tokio::fs::remove_file(&part).await;
+        if dir != base {
+            let _ = std::fs::remove_dir(&dir); // только если пустая
+        }
         web.lock().received.remove(idx);
         web.notify();
         return (StatusCode::BAD_REQUEST, "Загрузка оборвалась").into_response();

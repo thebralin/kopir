@@ -43,6 +43,12 @@ async function call(c, a) {
   try { return await invoke(c, a); } catch (e) { toast(String(e), true); throw e; }
 }
 const isUrl = (t) => /^https?:\/\/\S+$/i.test(t.trim());
+const setSettings = (patch) => { S.snap.settings = { ...S.snap.settings, ...patch }; return call('update_settings', { settings: S.snap.settings }); };
+/* Режим сохранения пачки: общая папка или своя папка с датой и временем */
+function batchToggle(label, title) {
+  return h('label', { class: 'check', title },
+    h('input', { type: 'checkbox', checked: S.snap.settings.batchFolders, onChange: (e) => setSettings({ batchFolders: e.target.checked }) }), label);
+}
 const peer = (id) => S.snap?.peers.find((p) => p.id === id);
 const hostOf = (a) => (a || '').replace(/:\d+$/, '');
 
@@ -203,7 +209,7 @@ async function runSpeed(id) {
 }
 
 function composer(p) {
-  const ta = h('textarea', { id: 'msg', rows: 1, placeholder: 'Текст или ссылка', 'aria-label': 'Сообщение' });
+  const ta = h('textarea', { id: 'msg', rows: 1, placeholder: p.kind === 'trusted' ? 'Текст или ссылка. Ссылку можно сразу открыть на том устройстве' : 'Текст или ссылка', 'aria-label': 'Сообщение' });
   const openBtn = h('button', { class: 'btn', hidden: true, 'data-needs-conn': '1', title: 'Сразу откроет ссылку в браузере на том устройстве', onClick: () => send(true) }, 'Открыть там');
   const send = async (open) => {
     const text = ta.value;
@@ -224,11 +230,14 @@ function composer(p) {
       h('button', { class: 'btn', 'data-needs-conn': '1', onClick: () => pick(true) }, 'Папку'),
       h('button', { class: 'btn', 'data-needs-conn': '1', title: 'Отправить текст из буфера обмена', onClick: () => call('send_clipboard', { peer: p.id }) }, 'Буфер')),
     ta,
-    h('div', { class: 'right' }, openBtn, h('button', { class: 'btn primary', 'data-needs-conn': '1', onClick: () => send(false) }, 'Отправить')));
+    h('div', { class: 'right' }, openBtn, h('button', { class: 'btn primary', 'data-needs-conn': '1', onClick: () => send(false) }, 'Отправить')),
+    h('div', { class: 'composer-opts' },
+      batchToggle('Каждую отправку файлов — в отдельную папку с датой и временем', 'Выключено: всё ложится в общую папку загрузок на том устройстве'),
+      p.kind === 'trusted' ? h('span', {}, 'Вставьте ссылку, и появится кнопка «Открыть там».') : null));
 }
 
 function sendPaths(id, paths) {
-  return call('send_files', { peer: id, paths });
+  return call('send_files', { peer: id, paths, batch: !!S.snap.settings.batchFolders });
 }
 
 function renderFeed() {
@@ -251,26 +260,28 @@ function textEl(it) {
     h('button', { onClick: () => call('copy_text', { text: it.text }).then(() => toast('Скопировано')) }, 'Копировать'))];
 }
 
-const STATE_TEXT = { waiting: 'Ждёт подтверждения', done: 'Готово', partial: 'Готово, но не всё', failed: 'Не получилось', rejected: 'Отклонено', canceled: 'Отменено' };
+const STATE_TEXT = { waiting: 'Ждёт подтверждения', done: 'Готово', partial: 'Готово, но не всё', failed: 'Не получилось', rejected: 'Отклонено', canceled: 'Отменено', paused: 'Связь прервалась. Продолжится само, когда устройство снова будет на связи' };
 
 function transferEl(t) {
-  const active = t.state === 'active' || t.state === 'waiting';
+  const active = t.state === 'active' || t.state === 'waiting' || t.state === 'paused';
   const pct = t.total ? t.done / t.total : 0;
   const bad = ['failed', 'rejected', 'partial'].includes(t.state);
   let sub;
   if (t.state === 'active') {
     const eta = t.speed > 0 ? Math.ceil((t.total - t.done) / t.speed) : null;
     sub = `${size(t.done)} из ${size(t.total)}, ${speedText(t.speed)}${eta !== null ? `, ещё ${eta < 60 ? `${eta} с` : `${Math.ceil(eta / 60)} мин`}` : ''}`;
+  } else if (t.state === 'paused') {
+    sub = `${size(t.done)} из ${size(t.total)}. ${STATE_TEXT.paused}`;
   } else {
     sub = `${t.files} ${plural(t.files, 'файл', 'файла', 'файлов')}, ${size(t.total)}. ${STATE_TEXT[t.state]}${t.error ? `: ${t.error}` : ''}`;
   }
   return h('div', { class: `bubble file${bad ? ' bad' : ''}`, 'data-transfer': t.id },
     h('div', { class: 'name' }, t.title),
-    t.state === 'active' ? h('div', { class: 'bar' }, h('i', { style: `width:${(pct * 100).toFixed(1)}%` })) : null,
+    t.state === 'active' || t.state === 'paused' ? h('div', { class: 'bar' + (t.state === 'paused' ? ' paused' : '') }, h('i', { style: `width:${(pct * 100).toFixed(1)}%` })) : null,
     h('div', { class: 'sub' }, sub),
     h('div', { class: 'acts', style: 'margin-top:4px' },
       active ? h('button', { onClick: () => call('cancel_transfer', { id: t.id }) }, 'Отменить') : null,
-      t.savedTo && t.state !== 'canceled' && t.state !== 'failed' ? h('button', { onClick: () => call('reveal', { path: t.savedTo }) }, 'Показать в папке') : null));
+      t.savedTo && !['canceled', 'failed', 'paused', 'active', 'waiting'].includes(t.state) ? h('button', { onClick: () => call('reveal', { path: t.savedTo }) }, 'Показать в папке') : null));
 }
 
 function onTransfer(t) {
@@ -449,7 +460,14 @@ function renderGuest() {
   const sendText = () => { if (textInput.value) { call('guest_web_text', { text: textInput.value }); textInput.value = ''; } };
   textInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendText(); });
   const qr = h('div', { class: 'qr' }); qr.innerHTML = g.qrSvg;
-  const row = (a, b) => h('div', { class: 'list-row' }, h('span', {}, a), h('span', {}, b));
+  const row = (a, b, ...acts) => h('div', { class: 'list-row' }, h('span', {}, a), acts.length ? h('span', { class: 'row-acts' }, b, ...acts) : h('span', {}, b));
+  const act = (label, fn) => h('button', { onClick: fn }, label);
+  const receivedRow = (r) => r.finished
+    ? row(r.name, size(r.size), act('Показать в папке', () => call('reveal', { path: r.path })))
+    : row(r.name, `${size(r.done)} из ${size(r.size)}`);
+  const textRow = (t) => isUrl(t.text)
+    ? row(t.text, t.fromGuest ? 'от гостя' : 'от вас', act('Открыть', () => call('open_url', { url: t.text.trim() })))
+    : row(t.text, t.fromGuest ? 'от гостя' : 'от вас');
   $('#main').replaceChildren(h('div', { class: 'pad' },
     h('h1', { class: 'title' }, 'Гость по QR-коду'),
     h('p', { class: 'lead' }, g.claimedBy ? `Страницу открыло устройство ${g.claimedBy}. Другие уже не войдут.` : 'Наведите камеру телефона на код.'),
@@ -461,13 +479,16 @@ function renderGuest() {
           ...(g.files.length ? g.files.map((f) => row(f.name, size(f.size))) : [h('p', { class: 'lead' }, 'Пока ничего. Добавьте файлы или перетащите их сюда.')]),
           h('button', { class: 'btn', style: 'margin-top:8px', onClick: pickAndAdd }, 'Добавить файлы')),
         h('div', { class: 'sec' }, h('h3', {}, 'Получено от гостя'),
-          ...(g.received.length ? g.received.map((r) => row(r.name, r.finished ? size(r.size) : `${size(r.done)} из ${size(r.size)}`)) : [h('p', { class: 'lead' }, 'Пока ничего.')])),
+          ...(g.received.length ? g.received.map(receivedRow) : [h('p', { class: 'lead' }, 'Пока ничего.')]),
+          h('div', { style: 'margin-top:10px;display:flex;flex-direction:column;gap:8px;align-items:flex-start' },
+            batchToggle('Каждую пачку — в отдельную папку с датой и временем', 'Значение по умолчанию для страницы гостя, там его можно переключить'),
+            h('button', { class: 'btn', onClick: () => call('open_downloads') }, 'Открыть папку загрузок'))),
         h('div', { class: 'sec' }, h('h3', {}, 'Текст'),
-          ...g.texts.map((t) => row(t.text, t.fromGuest ? 'от гостя' : 'от вас')),
+          ...g.texts.map(textRow),
           h('div', { class: 'pathrow', style: 'margin-top:8px' }, textInput, h('button', { class: 'btn', onClick: sendText }, 'Отправить'))),
         h('div', { class: 'sec', style: 'display:flex;gap:12px;align-items:center' },
           h('button', { class: 'btn danger', onClick: () => call('guest_web_stop') }, 'Закрыть страницу'),
-          h('span', { class: 'lead', style: 'margin:0' }, `Закроется сама через ${left} мин`))))));
+          h('span', { class: 'lead', style: 'margin:0' }, left > 0 ? `Закроется сама через ${left} мин` : 'Закроется, когда закончится передача'))))));
 }
 async function pickAndStart() {
   const r = await dialogApi.open({ multiple: true });
@@ -483,7 +504,7 @@ async function renderSettings() {
   S.mounted = 'settings';
   try { S.autostart = await invoke('get_autostart'); } catch { S.autostart = false; }
   const s = S.snap;
-  const set = (patch) => { S.snap.settings = { ...S.snap.settings, ...patch }; return call('update_settings', { settings: S.snap.settings }); };
+  const set = setSettings;
   const check = (label, key) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.settings[key], onChange: (e) => set({ [key]: e.target.checked }) }), label);
   const name = h('input', { class: 'input', value: s.settings.name, maxlength: 40, onChange: (e) => set({ name: e.target.value }) });
   const dl = h('input', { class: 'input', value: s.settings.downloadDir, readonly: true });

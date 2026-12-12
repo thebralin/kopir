@@ -33,7 +33,12 @@ Bidi-поток, первый байт тег: `1` передача файлов
 ### Передача файлов
 
 ```
-→ Offer { id, title, items: [{ path, size, dir, mtime }] }
+→ Offer { id, title, items: [{ path, size, dir, mtime }], batch, resume }   (batch: сложить в папку с датой; resume: продолжение передачи с тем же id; нет поля — false)
+   ← Accept { have: [{ index, offset, hash }] }   (докачка: hash — BLAKE3 первых offset байт; без hash и offset = size файл уже готов)
+   → FileHead { index, error, offset }   (offset: 0 или offset из have, если хеш начала совпал у отправителя)
+   Обрыв связи между доверенными устройствами — пауза: получатель хранит .kopirpart и журнал resume.json,
+   отправитель сам повторяет Offer с resume, когда устройство снова на связи. Отмена на паузе — Msg::DropResume { id }.
+   Через 7 дней без продолжения недокачанное удаляется.
 ← Accept | Reject { reason }
 → для каждого файла: FileHead { index, error? }, size байт, 32 байта BLAKE3
 ← TransferDone { failed: [path] }
