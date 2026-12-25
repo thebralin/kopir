@@ -861,3 +861,74 @@ async fn silent_stranger_does_not_hold_the_pairing_slot() {
     c.node.pair(&b.addr).unwrap();
     b.wait(|e| matches!(e, Event::PairShowCode { .. }).then_some(())).await;
 }
+
+/// То же, что делает `kopir --mcp`: запрос к запущенному приложению через `control.json`.
+async fn ask(dir: &Path, r: control::Request) -> Result<serde_json::Value> {
+    let d = dir.join("data");
+    tokio::task::spawn_blocking(move || control::call(&d, &r)).await.unwrap()
+}
+
+fn send_req(to: Option<&str>, paths: Vec<PathBuf>, text: Option<&str>, open: bool) -> control::Request {
+    control::Request::Send(control::SendRequest { to: to.map(Into::into), paths, text: text.map(Into::into), open })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_channel_lists_devices_and_sends() {
+    let mut a = node("A").await;
+    let mut b = node("Ноутбук").await;
+    pair(&mut a, &mut b).await;
+    let dir = a.dir.path().to_path_buf();
+    assert!(ask(&dir, control::Request::Devices).await.unwrap_err().to_string().contains("не запущен"));
+    control::start(a.node.clone()).await.unwrap();
+
+    let d = ask(&dir, control::Request::Devices).await.unwrap();
+    assert_eq!(d["devices"][0]["name"], "Ноутбук");
+    assert_eq!(d["devices"][0]["online"], true);
+
+    let want = write_tree(&a.src());
+    let r = ask(&dir, send_req(Some("ноутбук"), vec![a.src().join("папка")], Some("привет"), false)).await.unwrap();
+    assert_eq!(r["files"]["state"], "done", "{r}");
+    assert_eq!(r["text"], "sent");
+    for (rel, data) in &want {
+        assert_eq!(&std::fs::read(b.inbox().join(rel)).unwrap(), data, "{rel}");
+    }
+    assert_eq!(b.wait(|e| if let Event::TextIn { text, .. } = e { Some(text.clone()) } else { None }).await, "привет");
+
+    ask(&dir, send_req(None, vec![], Some("https://bralin.kz/"), true)).await.unwrap();
+    b.wait(|e| matches!(e, Event::OpenUrl { .. }).then_some(())).await;
+
+    // Ошибка в любом поле — ничего не отправлено, даже текст.
+    let before = a.node.timeline(&b.node.id()).len();
+    let bad = [
+        send_req(None, vec![], None, false),
+        send_req(None, vec!["папка".into()], Some("x"), false),
+        send_req(None, vec![a.src().join("нет такого")], Some("x"), false),
+        send_req(None, vec![], Some("не ссылка"), true),
+        send_req(Some("Чужой"), vec![], Some("x"), false),
+    ];
+    for r in bad {
+        let what = format!("{r:?}");
+        assert!(ask(&dir, r).await.is_err(), "{what}");
+    }
+    assert_eq!(a.node.timeline(&b.node.id()).len(), before);
+
+    a.node.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(ask(&dir, control::Request::Devices).await.unwrap_err().to_string().contains("не запущен"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_channel_ignores_callers_without_the_token() {
+    let a = node("A").await;
+    control::start(a.node.clone()).await.unwrap();
+    let ep: serde_json::Value = serde_json::from_slice(&std::fs::read(a.dir.path().join("data/control.json")).unwrap()).unwrap();
+    let port = ep["port"].as_u64().unwrap() as u16;
+    let zeros = format!("{}\n{{\"cmd\":\"devices\"}}\n", "0".repeat(32));
+    for msg in ["POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"cmd\":\"devices\"}\n", "\n{\"cmd\":\"devices\"}\n", zeros.as_str()] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(msg.as_bytes()).await.unwrap();
+        let mut got = vec![];
+        let _ = s.read_to_end(&mut got).await;
+        assert!(got.is_empty(), "{msg}");
+    }
+}

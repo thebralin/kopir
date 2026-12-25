@@ -219,6 +219,18 @@ fn env_port(name: &str, default: u16) -> u16 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+/// `kopir --mcp`: MCP-сервер для ИИ. Окна и сети нет, просит уже запущенное приложение.
+pub fn run_mcp() {
+    let data_dir = std::env::var_os("KOPIR_DATA_DIR").map(PathBuf::from).or_else(|| Some(dirs::data_dir()?.join(&context().config().identifier)));
+    if let Some(d) = data_dir {
+        kopir_core::mcp::run(&d);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     std::panic::set_hook(Box::new(|info| fatal(&format!("Приложение остановилось из-за ошибки:\n{info}"))));
@@ -254,6 +266,10 @@ pub fn run() {
                     std::process::exit(1);
                 }
             };
+            // Без этого канала не работает только отправка через ИИ, поэтому запуск не прерываем.
+            if let Err(err) = tauri::async_runtime::block_on(kopir_core::control::start(node.clone())) {
+                tracing::warn!("канал управления недоступен: {err}");
+            }
             let last = clipboard::Last::default();
             app.manage(node.clone());
             app.manage(last.clone());
@@ -316,6 +332,6 @@ pub fn run() {
             set_clipboard_sync, disconnect, forget, speedtest, update_settings, notes_list, note_save, note_delete,
             guest_web_start, guest_web_add, guest_web_text, guest_web_stop, reveal, open_downloads, open_url, get_autostart, set_autostart
         ])
-        .run(tauri::generate_context!())
+        .run(context())
         .expect("не удалось запустить приложение");
 }

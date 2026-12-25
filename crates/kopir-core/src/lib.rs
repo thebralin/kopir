@@ -1,8 +1,10 @@
 //! Ядро Көпір. Ничего не знает про Tauri, чтобы потом подключить его к Android.
 
+pub mod control;
 pub mod discovery;
 pub mod guest;
 pub mod identity;
+pub mod mcp;
 pub mod model;
 pub mod net;
 pub mod node;

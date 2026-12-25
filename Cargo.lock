@@ -2264,10 +2264,11 @@ dependencies = [
 
 [[package]]
 name = "kopir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "blake3",
+ "dirs 6.0.0",
  "kopir-core",
  "serde",
  "serde_json",
@@ -2284,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "kopir-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "blake3",

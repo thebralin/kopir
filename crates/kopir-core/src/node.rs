@@ -311,6 +311,17 @@ impl Node {
         st.timeline.iter().filter(|i| i.peer == peer).cloned().collect()
     }
 
+    /// Идущая или уже закончившаяся передача.
+    pub fn transfer(&self, id: &str) -> Option<TransferInfo> {
+        let st = self.inner.lock();
+        st.transfers.get(id).cloned().or_else(|| {
+            st.timeline.iter().rev().find_map(|i| match &i.body {
+                TimelineBody::Files { transfer } if transfer.id == id => Some(transfer.clone()),
+                _ => None,
+            })
+        })
+    }
+
     pub fn clear_timeline(&self, peer: &str) {
         self.inner.lock().timeline.retain(|i| i.peer != peer);
         self.inner.persist_timeline();
@@ -1585,7 +1596,7 @@ async fn speed_echo(mut tx: quinn::SendStream, mut rx: quinn::RecvStream) {
     let _ = tx.stopped().await;
 }
 
-fn is_web_url(t: &str) -> bool {
+pub(crate) fn is_web_url(t: &str) -> bool {
     let t = t.trim();
     (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace) && t.len() < 8192
 }
