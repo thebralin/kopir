@@ -188,6 +188,11 @@ async fn get_autostart(app: AppHandle) -> R<bool> {
 async fn set_autostart(app: AppHandle, on: bool) -> R<()> {
     plat::set_autostart(&app, on)
 }
+/// Где лежит программа: этот путь нужен ИИ-клиенту, чтобы запускать `kopir --mcp`.
+#[tauri::command]
+async fn app_path() -> R<PathBuf> {
+    std::env::current_exe().map_err(|x| x.to_string())
+}
 
 /* Для телефона: на ПК окно эти команды не зовёт */
 #[tauri::command]
@@ -217,7 +222,7 @@ pub(crate) fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         get_snapshot, get_timeline, clear_timeline, refresh, pair, guest_connect, submit_code, cancel_pair,
         resolve_guest, resolve_offer, cancel_transfer, send_files, send_text, send_clipboard, copy_text,
         set_clipboard_sync, disconnect, forget, speedtest, update_settings, notes_list, note_save, note_delete,
-        guest_web_start, guest_web_add, guest_web_text, guest_web_stop, reveal, open_downloads, open_url, get_autostart, set_autostart,
+        guest_web_start, guest_web_add, guest_web_text, guest_web_stop, reveal, open_downloads, open_url, get_autostart, set_autostart, app_path,
         pick_files, take_launch, battery_ok, ask_battery, quit_app
     ]
 }

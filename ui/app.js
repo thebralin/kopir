@@ -563,10 +563,24 @@ async function pickAndAdd() {
 }
 
 /* Настройки */
+/* MCP: ИИ-клиент сам запускает kopir --mcp, от нас нужны только команда или настройки с верным путём */
+function aiSection() {
+  const command = `claude mcp add --scope user kopir -- "${S.appPath}" --mcp`;
+  const config = JSON.stringify({ mcpServers: { kopir: { command: S.appPath, args: ['--mcp'] } } }, null, 2);
+  const copy = (text, done) => call('copy_text', { text }).then(() => toast(done));
+  return h('section', {}, h('h3', {}, 'Подключить к ИИ'),
+    h('p', { class: 'lead' }, 'ИИ на этом компьютере сможет отправлять файлы, текст и ссылки на ваши устройства. Например: «Скинь отчёт на ноутбук».'),
+    h('p', { class: 'lead' }, 'Для Claude Code выполните команду в терминале и перезапустите его:'),
+    h('code', { class: 'cmd' }, command),
+    h('div', { class: 'cmd-acts' },
+      h('button', { class: 'btn', onClick: () => copy(command, 'Команда скопирована') }, 'Скопировать команду'),
+      h('button', { class: 'btn', onClick: () => copy(config, 'Настройки скопированы') }, 'Настройки для другого клиента')),
+    h('p', { class: 'lead', style: 'font-size:13.5px' }, 'Другому клиенту с поддержкой MCP вставьте настройки в его файл конфигурации. При отправке Көпір должен быть запущен, можно в трее.'));
+}
 async function renderSettings() {
   S.mounted = 'settings';
   try { S.autostart = await invoke('get_autostart'); } catch { S.autostart = false; }
-  if (phone) S.batteryOk = await invoke('battery_ok');
+  if (phone) S.batteryOk = await invoke('battery_ok'); else S.appPath ??= await invoke('app_path');
   if (S.view.t !== 'settings') return;
   const s = S.snap;
   const set = setSettings;
@@ -591,6 +605,7 @@ async function renderSettings() {
         check('Показывать уведомления', 'notifications'),
         phone ? check('Держать связь при выключенном экране. Батарея садится быстрее', 'keepAwake') : check('Сворачивать в трей при закрытии окна', 'closeToTray'),
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: S.autostart, onChange: (e) => call('set_autostart', { on: e.target.checked }) }), phone ? 'Запускать после перезагрузки телефона' : 'Запускать вместе с системой'))),
+      phone ? null : aiSection(),
       h('section', {}, h('h3', {}, 'Сеть'),
         h('dl', { class: 'kv' },
           h('dt', {}, 'Адреса'), h('dd', {}, addrs),
