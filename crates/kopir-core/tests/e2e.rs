@@ -932,3 +932,68 @@ async fn control_channel_ignores_callers_without_the_token() {
         assert!(got.is_empty(), "{msg}");
     }
 }
+
+/// Как на Android: у файлов нет путей, только адреса, которые открывает сама система.
+struct FakeContent(PathBuf);
+
+impl kopir_core::source::FileSource for FakeContent {
+    fn expand(&self, path: &Path) -> Option<Result<Vec<LocalItem>>> {
+        let p = path.to_str()?.strip_prefix("content://")?;
+        let item = |path: &str, src: &str| LocalItem {
+            src: Some(PathBuf::from(format!("content://{src}"))),
+            offer: OfferItem { path: path.into(), size: std::fs::metadata(self.0.join(src)).map(|m| m.len()).unwrap_or(0), dir: false, mtime: Some(1_700_000_000_000) },
+        };
+        Some(match p {
+            "tree" => Ok(vec![
+                LocalItem { src: None, offer: OfferItem { path: "Камера".into(), size: 0, dir: true, mtime: None } },
+                item("Камера/фото.jpg", "1"),
+                item("Камера/видео.mp4", "2"),
+            ]),
+            "1" => Ok(vec![item("фото.jpg", "1")]),
+            _ => Err(Error::Msg("нет доступа к файлу".into())),
+        })
+    }
+    fn open(&self, path: &Path) -> Option<std::io::Result<std::fs::File>> {
+        Some(std::fs::File::open(self.0.join(path.to_str()?.strip_prefix("content://")?)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_without_paths_come_from_the_source() {
+    let store = TempDir::new().unwrap();
+    std::fs::write(store.path().join("1"), b"jpeg").unwrap();
+    let video: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    std::fs::write(store.path().join("2"), &video).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let mut c = cfg(dir.path(), port);
+    c.default_name = Some("Телефон".into());
+    c.source = Some(std::sync::Arc::new(FakeContent(store.path().to_path_buf())));
+    let (n, rx) = Node::start(c).await.unwrap();
+    let mut a = T { node: n, rx, dir, addr: format!("127.0.0.1:{port}") };
+    assert_eq!(a.node.snapshot().settings.name, "Телефон");
+    let mut b = node("ПК").await;
+    pair(&mut a, &mut b).await;
+    let peer = b.node.id();
+
+    let id = a.node.send_files(&peer, vec!["content://tree".into()]).await.unwrap();
+    let t = a.done(Some(&id)).await;
+    assert_eq!((t.state, t.title.as_str(), t.files), (TransferState::Done, "Камера", 2), "{:?}", t.error);
+    b.done(None).await;
+    assert_eq!(std::fs::read(b.inbox().join("Камера/фото.jpg")).unwrap(), b"jpeg");
+    assert_eq!(std::fs::read(b.inbox().join("Камера/видео.mp4")).unwrap(), video);
+
+    // Обычный путь рядом с адресом работает как прежде.
+    let plain = a.src().join("заметка.txt");
+    std::fs::write(&plain, b"text").unwrap();
+    let id = a.node.send_files(&peer, vec!["content://1".into(), plain]).await.unwrap();
+    let t = a.done(Some(&id)).await;
+    assert_eq!((t.state, t.title.as_str()), (TransferState::Done, "2 файла"));
+    b.done(None).await;
+    assert_eq!(std::fs::read(b.inbox().join("фото.jpg")).unwrap(), b"jpeg");
+    assert_eq!(std::fs::read(b.inbox().join("заметка.txt")).unwrap(), b"text");
+
+    let e = a.node.send_files(&peer, vec!["content://нет".into()]).await.unwrap_err();
+    assert!(e.to_string().contains("нет доступа"), "{e}");
+}

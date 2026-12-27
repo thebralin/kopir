@@ -33,11 +33,7 @@ fn bind(port: u16) -> std::io::Result<UdpSocket> {
     s.set_nonblocking(true)?;
     let addr: SocketAddr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into();
     s.bind(&addr.into())?;
-    let sock = UdpSocket::from_std(s.into())?;
-    for i in net::interfaces() {
-        let _ = sock.join_multicast_v4(MULTICAST, i.ip);
-    }
-    Ok(sock)
+    UdpSocket::from_std(s.into())
 }
 
 pub async fn run(inner: Arc<Inner>) {
@@ -49,6 +45,9 @@ pub async fn run(inner: Arc<Inner>) {
             return;
         }
     };
+
+    #[cfg(unix)]
+    inner.keep_fd(std::os::fd::AsRawFd::as_raw_fd(&*sock));
 
     let tx = sock.clone();
     let tx_inner = inner.clone();
@@ -68,6 +67,8 @@ pub async fn run(inner: Arc<Inner>) {
             let Some(data) = tx_inner.beacon(true) else { continue };
             let mut targets: Vec<Ipv4Addr> = vec![MULTICAST, Ipv4Addr::BROADCAST];
             for i in net::interfaces() {
+                // Каждый раз заново: сеть могла появиться уже после запуска. Повтор система отклонит.
+                let _ = tx.join_multicast_v4(MULTICAST, i.ip);
                 if let Some(b) = i.broadcast {
                     targets.push(b);
                 }

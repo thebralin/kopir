@@ -181,4 +181,61 @@ dialog p{color:var(--pencil);margin-top:8px}
 .toast{background:var(--deep);border:1px solid var(--rule-strong);border-left:3px solid var(--signal);padding:9px 13px;border-radius:3px;font-size:14px}
 .toast.bad{border-left-color:var(--bad)}
 
+/* Телефон: список и раздел по очереди, а не рядом */
+#topbar{display:none}
+.span-meta .note{flex-basis:100%;color:var(--pencil);font-size:13px}
+.folder{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:space-between;font-size:14px;color:var(--pencil)}
+.share{margin:14px -10px 8px;max-height:46vh;overflow-y:auto}
+.share .dev:disabled{opacity:.5;cursor:default}
+.preview{overflow-wrap:anywhere;max-height:6em;overflow:hidden}
+
+@media (max-width:720px){
+  body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  #rail{grid-row:1/-1;border-right:0}
+  body[data-view=home] #main,body:not([data-view=home]) #rail{display:none}
+  body:not([data-view=home]) #topbar{display:flex;align-items:center;gap:4px;background:var(--deep);border-bottom:1px solid var(--rule);padding:4px 14px 4px 4px;min-width:0}
+  #topbar b{font:600 18px/1.2 var(--draft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .back{background:none;border:0;width:48px;height:48px;font-size:22px;line-height:1;cursor:pointer;flex:none}
+  .title,.note-head h1{display:none}
+  .title+.lead{margin-top:0}
+  .pad{padding:18px 16px}
+  .span{padding:10px 16px 8px}
+  .span-row{grid-template-columns:minmax(0,1fr)}
+  .span-row .end{display:none}
+  .truss{max-height:44px}
+  .feed{padding:14px 16px}
+  .item{max-width:88%}
+  .file{min-width:min(240px,72vw)}
+  .composer{grid-template-columns:minmax(0,1fr) auto;padding:10px 16px 12px}
+  .composer .left{grid-column:1/-1;grid-row:2}
+  .composer .left .btn{flex:1}
+  .composer .hint{display:none}
+  .ways{grid-template-columns:1fr;margin-top:18px}
+  .way{padding:16px 0}
+  .way+.way{border-left:0;border-top:1px solid var(--rule);padding-left:0}
+  .notes{grid-template-columns:minmax(0,1fr)}
+  .note-list{border-right:0}
+  .note-head{justify-content:flex-end}
+  .notes.open .note-list,.notes:not(.open) .note-edit{display:none}
+  .note-edit{padding:12px 16px}
+  .guest{grid-template-columns:minmax(0,1fr);gap:22px}
+  .qr{width:min(280px,100%);margin:0 auto}
+  .kv{grid-template-columns:100px minmax(0,1fr)}
+  .code{font-size:38px}
+  dialog{padding:20px 18px}
+  #toasts{left:16px;right:16px;bottom:24px;max-width:none}
+}
+
+/* Под палец, а не под курсор */
+@media (pointer:coarse){
+  .btn{min-height:42px;padding:8px 14px}
+  .dev,.tool{padding-top:11px;padding-bottom:11px}
+  .linkish{padding:12px 10px}
+  .check{min-height:36px}
+  .check input{width:20px;height:20px;flex:none}
+  .acts button,.list-row .row-acts button{padding:7px 0}
+  .composer textarea{min-height:42px;padding:10px}
+  .note-row{padding-top:12px;padding-bottom:12px}
+}
+
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

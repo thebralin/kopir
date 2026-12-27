@@ -1,4 +1,4 @@
-//! Ядро Көпір. Ничего не знает про Tauri, чтобы потом подключить его к Android.
+//! Ядро Көпір. Ничего не знает про Tauri: на Android его держит фоновая служба, даже без окна.
 
 pub mod control;
 pub mod discovery;
@@ -12,6 +12,7 @@ pub mod notes;
 pub mod proto;
 pub mod resume;
 pub mod sanitize;
+pub mod source;
 pub mod store;
 pub mod tls;
 pub mod transfer;

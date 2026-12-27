@@ -172,8 +172,9 @@ impl GuestWeb {
         if paths.is_empty() {
             return Ok(());
         }
+        let items = transfer::expand(paths, self.inner.cfg.source.as_deref())?;
         let mut s = self.lock();
-        for item in transfer::expand(paths)? {
+        for item in items {
             if let Some(src) = item.src {
                 let id: u64 = rand::rng().random();
                 s.files.push((GuestFile { id: format!("{id:016x}"), name: item.offer.path, size: item.offer.size }, src));
@@ -246,7 +247,10 @@ async fn state(State(web): State<Arc<GuestWeb>>) -> Response {
 async fn download(State(web): State<Arc<GuestWeb>>, Path((_t, id)): Path<(String, String)>) -> Response {
     let found = web.lock().files.iter().find(|(f, _)| f.id == id).cloned();
     let Some((f, path)) = found else { return StatusCode::NOT_FOUND.into_response() };
-    let Ok(file) = tokio::fs::File::open(&path).await else { return StatusCode::GONE.into_response() };
+    let source = web.inner.cfg.source.clone();
+    let opened = tokio::task::spawn_blocking(move || crate::source::open(source.as_deref(), &path)).await;
+    let Ok(Ok(file)) = opened else { return StatusCode::GONE.into_response() };
+    let file = tokio::fs::File::from_std(file);
     let base = f.name.rsplit('/').next().unwrap_or("file");
     let encoded = percent_encoding::utf8_percent_encode(base, percent_encoding::NON_ALPHANUMERIC);
     let disposition = format!("attachment; filename*=UTF-8''{encoded}");

@@ -1,5 +1,5 @@
 //! Какие адреса есть у машины. Виртуальные адаптеры опускаем вниз списка:
-//! на Windows Hyper-V/VMware иначе лезут вперёд настоящего Wi-Fi.
+//! на Windows Hyper-V/VMware иначе лезут вперёд настоящего Wi-Fi, на телефоне — мобильная сеть.
 
 use crate::model::NetAddr;
 use std::net::Ipv4Addr;
@@ -15,6 +15,7 @@ pub struct Iface {
 const VIRTUAL: &[&str] = &[
     "vethernet", "vmware", "virtualbox", "vbox", "hyper-v", "wsl", "docker", "br-", "veth", "virbr",
     "tun", "tap", "wg", "tailscale", "zerotier", "loopback", "bluetooth", "npcap",
+    "rmnet", "ccmni", "pdp", "clat",
 ];
 
 pub fn interfaces() -> Vec<Iface> {

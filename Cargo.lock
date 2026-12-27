@@ -2264,11 +2264,12 @@ dependencies = [
 
 [[package]]
 name = "kopir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "blake3",
  "dirs 6.0.0",
+ "jni",
  "kopir-core",
  "serde",
  "serde_json",
@@ -2279,13 +2280,14 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tokio",
  "tracing",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "kopir-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "blake3",

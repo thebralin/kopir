@@ -15,6 +15,8 @@ pub struct Settings {
     /// Каждая пачка файлов ложится в свою папку с датой и временем.
     /// При прямой передаче решает отправитель, у гостевой страницы это значение по умолчанию.
     pub batch_folders: bool,
+    /// Android: держать связь и при выключенном экране. Расходует батарею.
+    pub keep_awake: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +29,7 @@ impl Default for Settings {
             notifications: true,
             close_to_tray: true,
             batch_folders: false,
+            keep_awake: true,
         }
     }
 }

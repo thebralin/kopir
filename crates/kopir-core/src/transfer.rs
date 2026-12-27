@@ -9,6 +9,7 @@ use crate::node::{Inner, SessionRef};
 use crate::proto::*;
 use crate::resume::{in_key, remove_empty_tree, InEntry, InFile, OutEntry, SavedItem};
 use crate::sanitize::{part_of, safe_rel_path, unique_path};
+use crate::source::{self, FileSource};
 use crate::{err, now_ms, Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -41,9 +42,13 @@ fn mtime_ms(m: &std::fs::Metadata) -> Option<u64> {
 }
 
 /// Разворачивает выбранные файлы и папки в плоский список. Симлинки не разыменовываем.
-pub fn expand(paths: &[PathBuf]) -> Result<Vec<LocalItem>> {
+pub fn expand(paths: &[PathBuf], source: Option<&dyn FileSource>) -> Result<Vec<LocalItem>> {
     let mut items = vec![];
     for p in paths {
+        if let Some(list) = source.and_then(|s| s.expand(p)) {
+            items.extend(list?);
+            continue;
+        }
         let meta = std::fs::metadata(p).map_err(|e| Error::Msg(format!("{}: {e}", p.display())))?;
         let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "диск".into());
         if meta.is_file() {
@@ -78,9 +83,10 @@ pub fn expand(paths: &[PathBuf]) -> Result<Vec<LocalItem>> {
     Ok(items)
 }
 
-pub fn title_of(paths: &[PathBuf], files: usize) -> String {
-    match paths {
-        [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "диск".into()),
+/// Одно выбранное называем по имени, несколько — числом файлов.
+pub fn title_of(items: &[LocalItem], picked: usize, files: usize) -> String {
+    match items.first() {
+        Some(i) if picked == 1 => i.offer.path.split('/').next().unwrap_or_default().to_string(),
         _ => format!("{} {}", files, plural_files(files)),
     }
 }
@@ -274,7 +280,7 @@ async fn send_inner(t: &mut Tracker, conn: &quinn::Connection, items: &[LocalIte
             continue;
         }
         let prefix = have.get(&index).and_then(|h| h.hash.clone().map(|x| (h.offset, x)));
-        let (mut file, mut h, start) = match open_from(src.clone(), prefix).await {
+        let (mut file, mut h, start) = match open_from(t.inner.clone(), src.clone(), prefix).await {
             Ok(v) => v,
             Err(e) => {
                 t.add(item.offer.size);
@@ -324,10 +330,10 @@ async fn send_inner(t: &mut Tracker, conn: &quinn::Connection, items: &[LocalIte
 
 /// Открывает файл для отправки. Если у получателя есть начало, сверяет его хеш со своим:
 /// совпало — продолжаем с этого места, нет (файл изменили) — шлём файл целиком заново.
-async fn open_from(src: PathBuf, prefix: Option<(u64, String)>) -> std::io::Result<(File, blake3::Hasher, u64)> {
+async fn open_from(inner: Arc<Inner>, src: PathBuf, prefix: Option<(u64, String)>) -> std::io::Result<(File, blake3::Hasher, u64)> {
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};
-        let mut f = std::fs::File::open(&src)?;
+        let mut f = source::open(inner.cfg.source.as_deref(), &src)?;
         let mut h = blake3::Hasher::new();
         if let Some((off, want)) = prefix.filter(|(off, _)| *off > 0) {
             let mut left = off;

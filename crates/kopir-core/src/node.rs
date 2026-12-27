@@ -6,6 +6,7 @@ use crate::identity::{short_id, Identity};
 use crate::model::*;
 use crate::notes::{Note, NotesDb};
 use crate::proto::*;
+use crate::source::FileSource;
 use crate::resume::{in_key, DropNotice, InEntry, OutEntry, ResumeDb, KEEP};
 use crate::store::JsonFile;
 use crate::{err, net, now_ms, tls, transfer, Error, Result};
@@ -47,6 +48,10 @@ pub struct NodeConfig {
     pub discovery: bool,
     /// Дополнительные адреса для маяков. Нужны тестам на одной машине.
     pub extra_targets: Vec<Ipv4Addr>,
+    /// Имя при первом запуске. Без него берётся сетевое имя машины.
+    pub default_name: Option<String>,
+    /// Как читать файлы, у которых нет обычного пути (Android).
+    pub source: Option<Arc<dyn FileSource>>,
     pub stop: CancellationToken,
 }
 
@@ -60,6 +65,8 @@ impl NodeConfig {
             guest_port: DEFAULT_GUEST_PORT,
             discovery: true,
             extra_targets: vec![],
+            default_name: None,
+            source: None,
             stop: CancellationToken::new(),
         }
     }
@@ -132,6 +139,8 @@ pub struct Inner {
     port: u16,
     timeline_path: PathBuf,
     os: String,
+    #[cfg(unix)]
+    fds: Mutex<Vec<i32>>,
 }
 
 #[derive(Clone)]
@@ -210,11 +219,14 @@ impl Node {
         let (sc, cc) = tls::build(&identity)?;
         let sock = bind_udp(cfg.quic_port)?;
         let port = sock.local_addr()?.port();
+        #[cfg(unix)]
+        let fds = Mutex::new(vec![std::os::fd::AsRawFd::as_raw_fd(&sock)]);
         let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(sc), sock, Arc::new(quinn::TokioRuntime))?;
 
         let mut settings: JsonFile<Settings> = JsonFile::load(cfg.data_dir.join("settings.json"));
         if settings.value.name.is_empty() {
-            settings.value.name = gethostname::gethostname().to_string_lossy().chars().take(40).collect();
+            let name = cfg.default_name.clone().unwrap_or_else(|| gethostname::gethostname().to_string_lossy().to_string());
+            settings.value.name = name.chars().take(40).collect();
         }
         if settings.value.download_dir.as_os_str().is_empty() {
             settings.value.download_dir = cfg.default_download_dir.clone();
@@ -281,6 +293,8 @@ impl Node {
             port,
             timeline_path,
             os: os_name(),
+            #[cfg(unix)]
+            fds,
             cfg,
         });
 
@@ -300,6 +314,12 @@ impl Node {
 
     pub fn port(&self) -> u16 {
         self.inner.port
+    }
+
+    /// Сокеты узла: Android умеет привязать их к Wi-Fi, когда основной сетью стала мобильная.
+    #[cfg(unix)]
+    pub fn socket_fds(&self) -> Vec<i32> {
+        self.inner.fds.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -332,6 +352,12 @@ impl Node {
             self.inner.scan.store(true, Ordering::SeqCst);
         }
         self.inner.probe.notify_one();
+    }
+
+    /// Сеть сменилась: напоминаем о себе, не дожидаясь очередного маяка.
+    pub fn network_changed(&self) {
+        self.refresh(false);
+        self.inner.emit(Event::Changed);
     }
 
     fn addr_of(&self, peer: &str) -> Result<SocketAddr> {
@@ -424,11 +450,12 @@ impl Node {
     /// `batch`: получатель сложит пачку в отдельную папку с датой и временем.
     pub async fn send_files_with(&self, peer: &str, paths: Vec<PathBuf>, batch: bool) -> Result<String> {
         let conn = self.inner.conn(peer)?;
-        let p2 = paths.clone();
-        let items = tokio::task::spawn_blocking(move || transfer::expand(&p2)).await.map_err(|e| Error::Msg(e.to_string()))??;
+        let picked = paths.len();
+        let source = self.inner.cfg.source.clone();
+        let items = tokio::task::spawn_blocking(move || transfer::expand(&paths, source.as_deref())).await.map_err(|e| Error::Msg(e.to_string()))??;
         let files = items.iter().filter(|i| !i.offer.dir).count();
         let total = items.iter().map(|i| i.offer.size).sum();
-        let info = transfer::new_out_info(peer, transfer::title_of(&paths, files), files as u32, total);
+        let info = transfer::new_out_info(peer, transfer::title_of(&items, picked, files), files as u32, total);
         let id = info.id.clone();
         let cancel = CancellationToken::new();
         self.inner.transfer_register(&info, cancel.clone());
@@ -649,6 +676,11 @@ impl Node {
 impl Inner {
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn keep_fd(&self, fd: i32) {
+        self.fds.lock().unwrap_or_else(|e| e.into_inner()).push(fd);
     }
 
     pub(crate) fn emit(&self, e: Event) {

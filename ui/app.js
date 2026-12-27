@@ -2,7 +2,12 @@ const T = window.__TAURI__;
 const invoke = (c, a) => T.core.invoke(c, a);
 const dialogApi = T.dialog;
 
-const S = { snap: null, view: { t: 'home' }, timeline: [], notes: [], noteId: null, modalQueue: [], modal: null, autostart: false, speed: {}, reqNames: {} };
+const S = { snap: null, view: { t: 'home' }, timeline: [], notes: [], noteId: null, modalQueue: [], modal: null, autostart: false, batteryOk: true, saving: null, speed: {}, reqNames: {} };
+
+/* Телефон отличается не только шириной: нет трея, перетаскивания и обычных путей к файлам */
+const phone = /Android/i.test(navigator.userAgent);
+/* Узкий экран показывает либо список, либо открытый раздел */
+const narrow = matchMedia('(max-width: 720px)');
 
 /* Мелкие помощники */
 function h(tag, attrs = {}, ...kids) {
@@ -41,6 +46,12 @@ function toast(msg, bad) {
 }
 async function call(c, a) {
   try { return await invoke(c, a); } catch (e) { toast(String(e), true); throw e; }
+}
+/* На ПК системное окно, на телефоне проводник Android. Пустой список: передумали */
+async function pickPaths(directory) {
+  if (phone) return call('pick_files', { directory });
+  const r = await dialogApi.open({ multiple: !directory, directory });
+  return r ? [].concat(r) : [];
 }
 const isUrl = (t) => /^https?:\/\/\S+$/i.test(t.trim());
 const setSettings = (patch) => { S.snap.settings = { ...S.snap.settings, ...patch }; return call('update_settings', { settings: S.snap.settings }); };
@@ -108,24 +119,46 @@ function renderRail() {
     const list = s.peers.filter((p) => p.kind === kind);
     if (list.length) box.append(h('div', { class: 'group' }, title), ...list.map(row));
   }
-  if (!s.peers.length) box.append(h('p', { class: 'rail-empty' }, 'Устройств пока нет. Запустите Көпір на другом компьютере в этой сети.'));
+  if (!s.peers.length) box.append(h('p', { class: 'rail-empty' }, phone ? 'Устройств пока нет. Запустите Көпір на компьютере и подключите телефон к той же сети Wi-Fi.' : 'Устройств пока нет. Запустите Көпір на другом компьютере в этой сети.'));
   box.append(h('button', { class: 'linkish', onClick: connectByAddress }, 'Подключить по адресу'));
 
   const tool = (t, label, badge) => h('button', { class: 'tool', 'aria-current': S.view.t === t ? 'true' : 'false', onClick: () => go({ t }) }, label, badge ? h('span', { class: 'badge' }, badge) : null);
   $('#tools').replaceChildren(tool('notes', 'Заметки'), tool('guest', 'Гость по QR-коду', s.guest ? 'открыт' : null), tool('settings', 'Настройки'));
 }
 
-/* Навигация */
+/* Навигация. На телефоне разделы ложатся в историю, чтобы работала системная кнопка «Назад» */
 function go(v) {
+  if (phone) {
+    if (v.t === 'home') history.replaceState(null, '');
+    else if (v.t !== S.view.t || v.id !== S.view.id) history.pushState({ v }, '');
+  }
+  show(v);
+}
+function setView(v) {
+  // Недописанную заметку сохраняем, пока её поля ещё на экране.
+  S.saving = flushNote();
   S.view = v;
+  document.body.dataset.view = v.t;
+}
+function show(v) {
+  setView(v);
   renderRail();
-  renderMain(true);
+  renderMain();
+}
+function back() {
+  if (history.state?.v) history.back(); else go({ t: 'home' });
+}
+function renderTopbar() {
+  const v = S.view;
+  const title = v.t === 'peer' ? peer(v.id)?.name : { notes: 'Заметки', guest: 'Гость по QR-коду', settings: 'Настройки' }[v.t];
+  $('#topbar').replaceChildren(h('button', { class: 'back', 'aria-label': 'Назад', onClick: back }, '←'), h('b', {}, title || ''));
 }
 async function renderMain() {
   const v = S.view;
+  renderTopbar();
   if (v.t === 'peer') {
     const p = peer(v.id);
-    if (!p) { S.view = { t: 'home' }; renderRail(); return renderHome(); }
+    if (!p) { setView({ t: 'home' }); renderRail(); return renderHome(); }
     if (p.kind === 'nearby') return renderNearby(p);
     return renderPeer(p);
   }
@@ -194,7 +227,8 @@ function renderSpan(p) {
       p.kind === 'trusted' ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: p.clipboardSync, onChange: (e) => call('set_clipboard_sync', { peer: p.id, on: e.target.checked }) }), 'Общий буфер обмена') : null,
       p.connected ? h('button', { class: 'btn', onClick: () => runSpeed(p.id) }, 'Замерить скорость') : null,
       p.kind === 'guest' ? h('button', { class: 'btn', onClick: () => call('disconnect', { peer: p.id }) }, 'Отключить') : null,
-      p.kind === 'trusted' ? h('button', { class: 'btn', onClick: () => askForget(p) }, 'Забыть') : null));
+      p.kind === 'trusted' ? h('button', { class: 'btn', onClick: () => askForget(p) }, 'Забыть') : null,
+      phone && p.clipboardSync ? h('span', { class: 'note' }, 'С телефона буфер уходит, только пока Көпір на экране: так устроен Android.') : null));
   paintTruss(active ? (active.total ? active.done / active.total : 0) : null);
 }
 
@@ -209,7 +243,7 @@ async function runSpeed(id) {
 }
 
 function composer(p) {
-  const ta = h('textarea', { id: 'msg', rows: 1, placeholder: p.kind === 'trusted' ? 'Текст или ссылка. Ссылку можно сразу открыть на том устройстве' : 'Текст или ссылка', 'aria-label': 'Сообщение' });
+  const ta = h('textarea', { id: 'msg', rows: 1, placeholder: p.kind === 'trusted' && !narrow.matches ? 'Текст или ссылка. Ссылку можно сразу открыть на том устройстве' : 'Текст или ссылка', 'aria-label': 'Сообщение' });
   const openBtn = h('button', { class: 'btn', hidden: true, 'data-needs-conn': '1', title: 'Сразу откроет ссылку в браузере на том устройстве', onClick: () => send(true) }, 'Открыть там');
   const send = async (open) => {
     const text = ta.value;
@@ -219,10 +253,10 @@ function composer(p) {
   };
   const fit = () => { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight + 2, 140)}px`; openBtn.hidden = !(p.kind === 'trusted' && isUrl(ta.value)); };
   ta.addEventListener('input', fit);
-  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(false); } });
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !phone) { e.preventDefault(); send(false); } });
   const pick = async (directory) => {
-    const r = await dialogApi.open({ multiple: !directory, directory });
-    if (r) sendPaths(p.id, Array.isArray(r) ? r : [r]);
+    const paths = await pickPaths(directory);
+    if (paths.length) sendPaths(p.id, paths);
   };
   return h('div', { class: 'composer', id: 'composer' },
     h('div', { class: 'left' },
@@ -233,7 +267,7 @@ function composer(p) {
     h('div', { class: 'right' }, openBtn, h('button', { class: 'btn primary', 'data-needs-conn': '1', onClick: () => send(false) }, 'Отправить')),
     h('div', { class: 'composer-opts' },
       batchToggle('Каждую отправку файлов — в отдельную папку с датой и временем', 'Выключено: всё ложится в общую папку загрузок на том устройстве'),
-      p.kind === 'trusted' ? h('span', {}, 'Вставьте ссылку, и появится кнопка «Открыть там».') : null));
+      p.kind === 'trusted' ? h('span', { class: 'hint' }, 'Вставьте ссылку, и появится кнопка «Открыть там».') : null));
 }
 
 function sendPaths(id, paths) {
@@ -243,7 +277,7 @@ function sendPaths(id, paths) {
 function renderFeed() {
   const f = $('#feed'); if (!f) return;
   f.replaceChildren();
-  if (!S.timeline.length) f.append(h('p', { class: 'feed-empty' }, 'Перетащите файлы в это окно или напишите текст внизу.'));
+  if (!S.timeline.length) f.append(h('p', { class: 'feed-empty' }, phone ? 'Выберите файлы или напишите текст внизу. Из других приложений отправляйте через «Поделиться».' : 'Перетащите файлы в это окно или напишите текст внизу.'));
   for (const it of S.timeline) f.append(itemEl(it));
   f.scrollTop = f.scrollHeight;
 }
@@ -260,6 +294,8 @@ function textEl(it) {
     h('button', { onClick: () => call('copy_text', { text: it.text }).then(() => toast('Скопировано')) }, 'Копировать'))];
 }
 
+/* Телефон открывает сам файл, ПК выделяет его в проводнике */
+const REVEAL = phone ? 'Открыть' : 'Показать в папке';
 const STATE_TEXT = { waiting: 'Ждёт подтверждения', done: 'Готово', partial: 'Готово, но не всё', failed: 'Не получилось', rejected: 'Отклонено', canceled: 'Отменено', paused: 'Связь прервалась. Продолжится само, когда устройство снова будет на связи' };
 
 function transferEl(t) {
@@ -281,7 +317,7 @@ function transferEl(t) {
     h('div', { class: 'sub' }, sub),
     h('div', { class: 'acts', style: 'margin-top:4px' },
       active ? h('button', { onClick: () => call('cancel_transfer', { id: t.id }) }, 'Отменить') : null,
-      t.savedTo && !['canceled', 'failed', 'paused', 'active', 'waiting'].includes(t.state) ? h('button', { onClick: () => call('reveal', { path: t.savedTo }) }, 'Показать в папке') : null));
+      t.savedTo && !['canceled', 'failed', 'paused', 'active', 'waiting'].includes(t.state) ? h('button', { onClick: () => call('reveal', { path: t.savedTo }) }, REVEAL) : null));
 }
 
 function onTransfer(t) {
@@ -334,7 +370,7 @@ function askForget(p) {
 const dlg = () => $('#modal');
 function showDialog(...kids) {
   S.modal = S.modal || { kind: 'plain' };
-  dlg().replaceChildren(...kids);
+  dlg().replaceChildren(...kids.filter(Boolean));
   if (!dlg().open) dlg().showModal();
 }
 function closeModal() {
@@ -383,26 +419,51 @@ function setModal(m) {
     const t = m.transfer;
     showDialog(h('h2', {}, `${m.from} отправляет файлы`), h('p', {}, `${t.title}: ${t.files} ${plural(t.files, 'файл', 'файла', 'файлов')}, ${size(t.total)}.`),
       h('div', { class: 'foot' }, h('button', { class: 'btn', onClick: close(() => call('resolve_offer', { transfer: t.id, accept: false })) }, 'Отклонить'), h('button', { class: 'btn primary', onClick: close(() => call('resolve_offer', { transfer: t.id, accept: true })) }, 'Принять')));
-  }
+  } else if (m.kind === 'share') renderShare(m);
+}
+
+/* «Поделиться» из другого приложения: осталось выбрать, куда. Список живой, устройства успевают подключиться */
+function renderShare(m) {
+  const { text, paths } = m.share;
+  const link = !!text && isUrl(text);
+  const peers = S.snap.peers.filter((p) => p.kind !== 'nearby');
+  const send = async (p) => {
+    closeModal();
+    go({ t: 'peer', id: p.id });
+    if (text) await call('send_text', { peer: p.id, text, open: !!m.open && p.kind === 'trusted' });
+    else await sendPaths(p.id, paths);
+  };
+  const row = (p) => h('button', { class: `dev${p.connected ? ' on' : ''}`, disabled: !p.connected, onClick: () => send(p) },
+    devIcon(p.os), h('span', { class: 'n' }, p.name), h('span', { class: 'lamp' }),
+    h('span', { class: 's' }, p.connected ? 'На связи' : p.reachable ? 'Подключается' : 'Не в сети'));
+  showDialog(h('h2', {}, text ? (link ? 'Отправить ссылку' : 'Отправить текст') : `Отправить ${paths.length} ${plural(paths.length, 'файл', 'файла', 'файлов')}`),
+    text ? h('p', { class: 'preview' }, text.slice(0, 200)) : null,
+    peers.length ? h('div', { class: 'share' }, ...peers.map(row)) : h('p', {}, 'Своих устройств пока нет. Подключите компьютер в списке «Рядом» и поделитесь ещё раз.'),
+    link && peers.length ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: m.open, onChange: (e) => { m.open = e.target.checked; } }), 'Сразу открыть там в браузере') : null,
+    h('div', { class: 'foot' }, h('button', { class: 'btn', onClick: closeModal }, 'Не отправлять')));
 }
 
 /* Заметки */
 async function loadNotes() { S.notes = await invoke('notes_list'); }
 let noteTimer = null, noteDirty = false;
 async function renderNotes() {
+  await S.saving;
   await loadNotes();
+  if (S.view.t !== 'notes') return;
   S.mounted = 'notes';
-  if (!S.notes.find((n) => n.id === S.noteId)) S.noteId = S.notes[0]?.id ?? null;
+  if (S.view.id || narrow.matches) S.noteId = S.view.id ?? null;
+  if (!S.notes.find((n) => n.id === S.noteId)) S.noteId = narrow.matches ? null : S.notes[0]?.id ?? null;
   const list = h('div', { class: 'note-list', id: 'notelist' });
   const editor = h('div', { class: 'note-edit', id: 'noteedit' });
-  $('#main').replaceChildren(h('div', { class: 'notes' }, list, editor));
+  $('#main').replaceChildren(h('div', { class: 'notes' + (S.noteId ? ' open' : '') }, list, editor));
   renderNoteList(); renderEditor();
 }
 function renderNoteList() {
   const list = $('#notelist'); if (!list) return;
   list.replaceChildren(h('div', { class: 'note-head' }, h('h1', {}, 'Заметки'), h('button', { class: 'btn', onClick: newNote }, 'Новая')),
-    ...S.notes.map((n) => h('button', { class: 'note-row', 'aria-current': n.id === S.noteId ? 'true' : 'false', onClick: () => { flushNote(); S.noteId = n.id; renderNoteList(); renderEditor(); } },
-      h('b', {}, n.title || 'Без названия'), h('small', {}, n.body.slice(0, 60) || clock(n.updatedAt)))));
+    ...S.notes.map((n) => h('button', { class: 'note-row', 'aria-current': n.id === S.noteId ? 'true' : 'false', onClick: () => { if (narrow.matches) return go({ t: 'notes', id: n.id }); flushNote(); S.noteId = n.id; renderNoteList(); renderEditor(); } },
+      h('b', {}, n.title || 'Без названия'), h('small', {}, n.body.slice(0, 60) || clock(n.updatedAt)))),
+    S.notes.length || !narrow.matches ? '' : h('p', { class: 'rail-empty' }, 'Заметки сами появляются на всех ваших постоянных устройствах. Нажмите «Новая», чтобы начать.'));
 }
 function renderEditor() {
   const box = $('#noteedit'); if (!box) return;
@@ -415,7 +476,7 @@ function renderEditor() {
   const body = h('textarea', { id: 'nbody', placeholder: 'Текст заметки', 'aria-label': 'Текст заметки', onInput: noteChanged });
   body.value = n.body;
   box.replaceChildren(title, body, h('div', { class: 'note-foot' }, h('span', { id: 'nstate' }, `Изменена ${clock(n.updatedAt)}`),
-    h('button', { class: 'btn danger', onClick: async () => { await call('note_delete', { id: n.id }); S.noteId = null; renderNotes(); } }, 'Удалить')));
+    h('button', { class: 'btn danger', onClick: async () => { clearTimeout(noteTimer); noteDirty = false; await call('note_delete', { id: n.id }); S.noteId = null; if (S.view.id) back(); else renderNotes(); } }, 'Удалить')));
 }
 function noteChanged() {
   noteDirty = true;
@@ -424,9 +485,10 @@ function noteChanged() {
 }
 async function flushNote() {
   clearTimeout(noteTimer);
-  if (!noteDirty || !S.noteId) return;
+  // Полей нет: редактор уже закрыт. Сохранить сейчас значило бы стереть заметку.
+  if (!noteDirty || !S.noteId || !$('#nbody')) return;
   noteDirty = false;
-  const title = $('#ntitle')?.value ?? ''; const body = $('#nbody')?.value ?? '';
+  const title = $('#ntitle').value; const body = $('#nbody').value;
   const n = await call('note_save', { id: S.noteId, title, body });
   const i = S.notes.findIndex((x) => x.id === n.id);
   if (i >= 0) S.notes[i] = n;
@@ -437,6 +499,7 @@ async function newNote() {
   await flushNote();
   const n = await call('note_save', { id: null, title: '', body: '' });
   S.noteId = n.id;
+  if (narrow.matches) return go({ t: 'notes', id: n.id });
   await renderNotes();
   $('#ntitle')?.focus();
 }
@@ -450,7 +513,7 @@ function renderGuest() {
       h('h1', { class: 'title' }, 'Гость по QR-коду'),
       h('p', { class: 'lead' }, 'Телефон или чужой ноутбук подключается без приложения: наводит камеру на код и открывает страницу в браузере. Можно забирать файлы отсюда и загружать свои.'),
       h('p', { class: 'lead' }, 'Страница работает 30 минут и только на первом открывшем её устройстве.'),
-      h('div', { style: 'margin-top:20px;display:flex;gap:8px' },
+      h('div', { style: 'margin-top:20px;display:flex;flex-wrap:wrap;gap:8px' },
         h('button', { class: 'btn primary', onClick: () => call('guest_web_start', { paths: [], ip: null }) }, 'Показать QR-код'),
         h('button', { class: 'btn', onClick: pickAndStart }, 'Выбрать файлы и показать'))));
     return;
@@ -463,7 +526,7 @@ function renderGuest() {
   const row = (a, b, ...acts) => h('div', { class: 'list-row' }, h('span', {}, a), acts.length ? h('span', { class: 'row-acts' }, b, ...acts) : h('span', {}, b));
   const act = (label, fn) => h('button', { onClick: fn }, label);
   const receivedRow = (r) => r.finished
-    ? row(r.name, size(r.size), act('Показать в папке', () => call('reveal', { path: r.path })))
+    ? row(r.name, size(r.size), act(REVEAL, () => call('reveal', { path: r.path })))
     : row(r.name, `${size(r.done)} из ${size(r.size)}`);
   const textRow = (t) => isUrl(t.text)
     ? row(t.text, t.fromGuest ? 'от гостя' : 'от вас', act('Открыть', () => call('open_url', { url: t.text.trim() })))
@@ -476,7 +539,7 @@ function renderGuest() {
         h('p', { class: 'warn' }, 'Данные идут по сети без шифрования. Не передавайте так пароли и документы.')),
       h('div', {},
         h('div', { class: 'sec' }, h('h3', {}, 'Гость может скачать'),
-          ...(g.files.length ? g.files.map((f) => row(f.name, size(f.size))) : [h('p', { class: 'lead' }, 'Пока ничего. Добавьте файлы или перетащите их сюда.')]),
+          ...(g.files.length ? g.files.map((f) => row(f.name, size(f.size))) : [h('p', { class: 'lead' }, phone ? 'Пока ничего. Добавьте файлы.' : 'Пока ничего. Добавьте файлы или перетащите их сюда.')]),
           h('button', { class: 'btn', style: 'margin-top:8px', onClick: pickAndAdd }, 'Добавить файлы')),
         h('div', { class: 'sec' }, h('h3', {}, 'Получено от гостя'),
           ...(g.received.length ? g.received.map(receivedRow) : [h('p', { class: 'lead' }, 'Пока ничего.')]),
@@ -491,18 +554,20 @@ function renderGuest() {
           h('span', { class: 'lead', style: 'margin:0' }, left > 0 ? `Закроется сама через ${left} мин` : 'Закроется, когда закончится передача'))))));
 }
 async function pickAndStart() {
-  const r = await dialogApi.open({ multiple: true });
-  if (r) call('guest_web_start', { paths: Array.isArray(r) ? r : [r], ip: null });
+  const paths = await pickPaths(false);
+  if (paths.length) call('guest_web_start', { paths, ip: null });
 }
 async function pickAndAdd() {
-  const r = await dialogApi.open({ multiple: true });
-  if (r) call('guest_web_add', { paths: Array.isArray(r) ? r : [r] });
+  const paths = await pickPaths(false);
+  if (paths.length) call('guest_web_add', { paths });
 }
 
 /* Настройки */
 async function renderSettings() {
   S.mounted = 'settings';
   try { S.autostart = await invoke('get_autostart'); } catch { S.autostart = false; }
+  if (phone) S.batteryOk = await invoke('battery_ok');
+  if (S.view.t !== 'settings') return;
   const s = S.snap;
   const set = setSettings;
   const check = (label, key) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.settings[key], onChange: (e) => set({ [key]: e.target.checked }) }), label);
@@ -514,14 +579,18 @@ async function renderSettings() {
     h('div', { class: 'form' },
       h('section', {},
         h('label', { class: 'line' }, h('span', {}, 'Имя этого устройства'), name),
-        h('label', { class: 'line' }, h('span', {}, 'Папка для полученных файлов'), h('div', { class: 'pathrow' }, dl,
+        phone ? h('div', { class: 'folder' }, h('span', {}, 'Полученные файлы лежат в «Загрузки/Kopir».'), h('button', { class: 'btn', onClick: () => call('open_downloads') }, 'Открыть папку'))
+        : h('label', { class: 'line' }, h('span', {}, 'Папка для полученных файлов'), h('div', { class: 'pathrow' }, dl,
           h('button', { class: 'btn', onClick: async () => { const r = await dialogApi.open({ directory: true }); if (r) { dl.value = r; set({ downloadDir: r }); } } }, 'Выбрать')))),
+      phone && !S.batteryOk ? h('section', {}, h('h3', {}, 'Работа в фоне'),
+        h('p', { class: 'warn' }, 'Android экономит батарею и может усыплять Көпір. Тогда связь рвётся, когда экран выключен.'),
+        h('button', { class: 'btn primary', style: 'margin-top:12px', onClick: () => call('ask_battery') }, 'Разрешить работу в фоне')) : null,
       h('section', {}, h('div', { class: 'checks' },
         check('Показывать это устройство в сети', 'visible'),
         check('Принимать файлы со своих устройств без вопроса', 'autoAccept'),
         check('Показывать уведомления', 'notifications'),
-        check('Сворачивать в трей при закрытии окна', 'closeToTray'),
-        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: S.autostart, onChange: (e) => call('set_autostart', { on: e.target.checked }) }), 'Запускать вместе с системой'))),
+        phone ? check('Держать связь при выключенном экране. Батарея садится быстрее', 'keepAwake') : check('Сворачивать в трей при закрытии окна', 'closeToTray'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: S.autostart, onChange: (e) => call('set_autostart', { on: e.target.checked }) }), phone ? 'Запускать после перезагрузки телефона' : 'Запускать вместе с системой'))),
       h('section', {}, h('h3', {}, 'Сеть'),
         h('dl', { class: 'kv' },
           h('dt', {}, 'Адреса'), h('dd', {}, addrs),
@@ -529,7 +598,9 @@ async function renderSettings() {
           h('dt', {}, 'Отпечаток'), h('dd', {}, s.shortId),
           h('dt', {}, 'Версия'), h('dd', {}, s.version)),
         h('button', { class: 'btn', style: 'margin-top:12px', onClick: () => { call('refresh', { scan: true }); toast('Проверяю адреса в подсети'); } }, 'Найти устройства перебором'),
-        h('p', { class: 'lead', style: 'font-size:13.5px' }, 'Для сетей, где роутер режет широковещание. Отправляет короткий запрос на все адреса вашей подсети.')))));
+        h('p', { class: 'lead', style: 'font-size:13.5px' }, 'Для сетей, где роутер режет широковещание. Отправляет короткий запрос на все адреса вашей подсети.')),
+      phone ? h('section', {}, h('button', { class: 'btn danger', onClick: () => call('quit_app') }, 'Выключить Көпір'),
+        h('p', { class: 'lead', style: 'font-size:13.5px' }, 'Связь прервётся, пока не откроете приложение снова.')) : null)));
 }
 
 /* События ядра */
@@ -538,9 +609,11 @@ async function refreshSnap() {
   renderRail();
   if (S.view.t === 'peer') renderMain();
   else if (S.view.t === 'home' || S.mounted === 'home') renderHome();
+  if (S.modal?.kind === 'share') setModal(S.modal);
 }
 
-T.event.listen('kopir', ({ payload: e }) => {
+T.event.listen('kopir', ({ payload }) => onEvent(payload));
+function onEvent(e) {
   switch (e.type) {
     case 'changed': refreshSnap(); break;
     case 'timeline':
@@ -581,10 +654,37 @@ T.event.listen('kopir', ({ payload: e }) => {
       break;
     default:
   }
-});
+}
+
+/* Телефон: с чем открыли приложение, возврат из фона, системная кнопка «Назад» */
+async function takeLaunch(first) {
+  const l = await invoke('take_launch');
+  if (first) l.pending.forEach(onEvent);
+  if (l.openPeer && peer(l.openPeer)) go({ t: 'peer', id: l.openPeer });
+  if (l.share) queueModal({ kind: 'share', share: l.share });
+}
+if (phone) {
+  T.event.listen('kopir-launch', () => { if (S.snap) takeLaunch(false); });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) return flushNote();
+    if (!S.snap) return;
+    // Пока окно было спрятано, ход передач в него не приходил.
+    if (S.view.t === 'peer') S.mounted = null;
+    await refreshSnap();
+    if (S.view.t === 'settings') renderSettings();
+  });
+  addEventListener('popstate', (e) => {
+    if (S.modal) {
+      history.pushState({ v: S.view }, '');
+      if (S.modal.kind === 'plain' || S.modal.kind === 'share') closeModal();
+      return;
+    }
+    show(e.state?.v || { t: 'home' });
+  });
+}
 
 /* Перетаскивание файлов из системы */
-T.webview.getCurrentWebview().onDragDropEvent(({ payload: p }) => {
+if (!phone) T.webview.getCurrentWebview().onDragDropEvent(({ payload: p }) => {
   const canPeer = S.view.t === 'peer' && peer(S.view.id)?.connected;
   const canGuest = S.view.t === 'guest' && S.snap?.guest;
   const ok = canPeer || canGuest;
@@ -605,9 +705,9 @@ document.addEventListener('contextmenu', (e) => { if (!e.target.closest('textare
 (async function init() {
   S.snap = await invoke('get_snapshot');
   const first = S.snap.peers.find((p) => p.connected);
-  S.view = first ? { t: 'peer', id: first.id } : { t: 'home' };
-  renderRail();
-  renderMain();
+  if (phone) history.replaceState(null, '');
+  show(first && !narrow.matches? { t: 'peer', id: first.id } : { t: 'home' });
+  if (phone) takeLaunch(true);
 })();
 
 window.__kopirState = S;
